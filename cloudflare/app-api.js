@@ -1355,6 +1355,240 @@ export async function handleAppApi(request, env, path) {
     });
   }
 
+  // ---- Creator Marketplace (public-profile fields ONLY; no contact leak) ----
+  function toPublicCreator(row) {
+    if (!row) return null;
+    return {
+      id: row.id,
+      platform: row.platform,
+      username: row.username,
+      display_name: row.display_name || row.username,
+      avatar_url: row.avatar_url || '',
+      profile_url: row.profile_url || '',
+      followers: Number(row.followers) || 0,
+      engagement_rate: Number(row.engagement_rate) || 0,
+      category: row.category || '',
+      source: row.source || 'public_profile',
+      listed_at: row.contributed_at || row.created_at || null,
+      is_sample: Number(row.is_sample) === 1,
+    };
+  }
+
+  if (method === 'GET' && path === '/api/marketplace/creators') {
+    return withAuth(env, request, 'kol.read', async () => {
+      const url = new URL(request.url);
+      const platform = (url.searchParams.get('platform') || '').trim();
+      const category = (url.searchParams.get('category') || '').trim();
+      const q = (url.searchParams.get('q') || '').trim();
+      const minFollowers = parseInt(url.searchParams.get('min_followers') || '', 10);
+      const sortKey = url.searchParams.get('sort') || 'followers';
+      const limitRaw = parseInt(url.searchParams.get('limit') || '24', 10);
+      const offsetRaw = parseInt(url.searchParams.get('offset') || '0', 10);
+      const limit = Number.isFinite(limitRaw) && limitRaw > 0 ? Math.min(limitRaw, 100) : 24;
+      const offset = Number.isFinite(offsetRaw) && offsetRaw > 0 ? offsetRaw : 0;
+      const orderBy = ({
+        followers: 'followers DESC, username ASC',
+        engagement: 'engagement_rate DESC, username ASC',
+        recent: 'contributed_at DESC, username ASC',
+      })[sortKey] || 'followers DESC, username ASC';
+
+      const clauses = [];
+      const params = [];
+      if (platform) {
+        clauses.push('LOWER(platform) = ?');
+        params.push(platform.toLowerCase());
+      }
+      if (category) {
+        clauses.push('LOWER(category) = ?');
+        params.push(category.toLowerCase());
+      }
+      if (Number.isFinite(minFollowers) && minFollowers > 0) {
+        clauses.push('followers >= ?');
+        params.push(minFollowers);
+      }
+      if (q) {
+        const needle = `%${q.toLowerCase().replace(/[\\%_]/g, (c) => `\\${c}`)}%`;
+        clauses.push("(LOWER(username) LIKE ? ESCAPE '\\' OR LOWER(display_name) LIKE ? ESCAPE '\\')");
+        params.push(needle, needle);
+      }
+      const where = clauses.length ? `WHERE ${clauses.join(' AND ')}` : '';
+      const projection =
+        'SELECT id, platform, username, display_name, avatar_url, profile_url, ' +
+        'followers, engagement_rate, category, source, contributed_at, is_sample';
+
+      try {
+        const listStmt = env.DB.prepare(
+          `${projection} FROM creators_public ${where} ORDER BY ${orderBy} LIMIT ? OFFSET ?`
+        ).bind(...params, limit, offset);
+        const countStmt = env.DB.prepare(
+          `SELECT COUNT(*) as count FROM creators_public ${where}`
+        ).bind(...params);
+        const catsStmt = env.DB.prepare(
+          "SELECT DISTINCT category FROM creators_public WHERE category IS NOT NULL AND category <> '' ORDER BY category LIMIT 60"
+        );
+        const sampleStmt = env.DB.prepare(
+          'SELECT 1 as present FROM creators_public WHERE is_sample = 1 LIMIT 1'
+        );
+
+        const [page, countRow, cats, sampleRow] = await Promise.all([
+          listStmt.all(),
+          countStmt.first(),
+          catsStmt.all(),
+          sampleStmt.first(),
+        ]);
+
+        return json({
+          items: (page.results || []).map(toPublicCreator),
+          total: parseInt(countRow?.count, 10) || 0,
+          limit,
+          offset,
+          categories: (cats.results || []).map((r) => r.category).filter(Boolean),
+          has_sample: !!sampleRow,
+        });
+      } catch {
+        // Empty catalog OK when table missing / not migrated yet.
+        return json({ items: [], total: 0, limit, offset, categories: [], has_sample: false });
+      }
+    });
+  }
+
+  const marketplaceAddMatch = path.match(/^\/api\/marketplace\/creators\/([^/]+)\/add-to-campaign$/);
+  if (marketplaceAddMatch && method === 'POST') {
+    return withAuth(env, request, 'kol.create', async ({ workspace }) => {
+      const creatorId = decodeURIComponent(marketplaceAddMatch[1]);
+      const body = await readJson(request);
+      const campaignId = body.campaign_id;
+      if (!campaignId) return json({ error: 'campaign_id is required' }, 400);
+
+      const creatorRow = await env.DB.prepare(
+        `SELECT id, platform, username, display_name, avatar_url, profile_url, followers,
+                engagement_rate, category, source, contributed_at, is_sample
+         FROM creators_public WHERE id = ?`
+      ).bind(creatorId).first();
+      if (!creatorRow) return json({ error: 'Creator not found in the marketplace' }, 404);
+      const creator = toPublicCreator(creatorRow);
+      if (creator.is_sample) {
+        return json({
+          error: 'Sample creators are demo data and cannot be added to a campaign',
+          code: 'SAMPLE_NOT_ADDABLE',
+        }, 400);
+      }
+
+      const campaign = await env.DB.prepare(
+        `SELECT id FROM campaigns WHERE id = ? AND workspace_id = ?`
+      ).bind(campaignId, workspace.id).first();
+      if (!campaign) return json({ error: 'Campaign not found' }, 404);
+
+      const existing = await env.DB.prepare(
+        `SELECT id FROM kols WHERE workspace_id = ? AND campaign_id = ? AND platform = ? AND username = ?`
+      ).bind(workspace.id, campaignId, creator.platform, creator.username).first();
+      if (existing) {
+        return json({
+          error: 'This creator is already in the campaign',
+          code: 'ALREADY_IN_CAMPAIGN',
+          id: existing.id,
+        }, 409);
+      }
+
+      const kolId = crypto.randomUUID();
+      await env.DB.prepare(
+        `INSERT INTO kols (id, workspace_id, campaign_id, platform, username, display_name,
+          avatar_url, followers, engagement_rate, category, profile_url, email, contact_info, status)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, '', '{}', 'pending')`
+      ).bind(
+        kolId,
+        workspace.id,
+        campaignId,
+        creator.platform,
+        creator.username,
+        creator.display_name || creator.username,
+        creator.avatar_url || '',
+        Number(creator.followers) || 0,
+        Number(creator.engagement_rate) || 0,
+        creator.category || '',
+        creator.profile_url || ''
+      ).run();
+
+      return json({
+        id: kolId,
+        campaign_id: campaignId,
+        platform: creator.platform,
+        username: creator.username,
+        status: 'pending',
+      });
+    });
+  }
+
+  if (method === 'POST' && path === '/api/marketplace/contribute') {
+    return withAuth(env, request, null, async ({ user, workspace }) => {
+      // Platform admin only (users.role), same gate as Express requirePlatformAdmin.
+      if (user.role !== 'admin') {
+        return json({ error: 'Platform admin required', code: 'FORBIDDEN' }, 403);
+      }
+      const body = await readJson(request);
+      const limit = Math.min(parseInt(body?.limit, 10) || 500, 1000);
+      let scraped = [];
+      try {
+        const { results } = await env.DB.prepare(
+          `SELECT id, platform, username, display_name, avatar_url, profile_url,
+                  followers, engagement_rate, category
+           FROM kol_database
+           WHERE workspace_id = ? AND scrape_status = 'complete'
+             AND username IS NOT NULL AND username <> ''
+           ORDER BY followers DESC LIMIT ?`
+        ).bind(workspace.id, limit).all();
+        scraped = results || [];
+      } catch {
+        scraped = [];
+      }
+
+      let contributed = 0;
+      let refreshed = 0;
+      let skipped = 0;
+      for (const kol of scraped) {
+        const platform = String(kol.platform || '').trim().toLowerCase();
+        const username = String(kol.username || '').trim();
+        if (!platform || !username) { skipped++; continue; }
+        const displayName = kol.display_name || username;
+        const avatarUrl = kol.avatar_url || '';
+        const profileUrl = kol.profile_url || '';
+        const followers = Number(kol.followers) || 0;
+        const engagement = Number(kol.engagement_rate) || 0;
+        const cat = kol.category || '';
+
+        try {
+          const upd = await env.DB.prepare(
+            `UPDATE creators_public SET display_name = ?, avatar_url = ?, profile_url = ?,
+             followers = ?, engagement_rate = ?, category = ?, contributed_at = CURRENT_TIMESTAMP,
+             updated_at = CURRENT_TIMESTAMP
+             WHERE platform = ? AND username = ? AND contributed_by_workspace_id = ? AND is_sample = 0`
+          ).bind(
+            displayName, avatarUrl, profileUrl, followers, engagement, cat,
+            platform, username, workspace.id
+          ).run();
+          if ((upd.meta?.changes || 0) > 0) { refreshed++; continue; }
+        } catch { /* fall through to insert */ }
+
+        try {
+          await env.DB.prepare(
+            `INSERT INTO creators_public
+               (id, platform, username, display_name, avatar_url, profile_url, followers,
+                engagement_rate, category, source, contributed_by_workspace_id, is_sample)
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'public_profile', ?, 0)`
+          ).bind(
+            crypto.randomUUID(), platform, username, displayName, avatarUrl, profileUrl,
+            followers, engagement, cat, workspace.id
+          ).run();
+          contributed++;
+        } catch {
+          skipped++;
+        }
+      }
+
+      return json({ contributed, refreshed, skipped, total: scraped.length });
+    });
+  }
+
   // Explicit 501 for known write/side-effect routes that need Node
   const nodeOnly = [
     [/^\/api\/pipeline\/process/, 'Pipeline scrape/write needs Node'],

@@ -69,7 +69,7 @@ Seeded into D1 `influencer` for SPA `#/login` testing:
 
 Auth: `POST /api/auth/login`, `GET /api/auth/me`, `POST /api/auth/logout`, `GET /api/auth/workspaces`, `GET /api/auth/permissions|roles`, Google status stub.
 
-Also on Workers (workspace-scoped): campaigns CRUD, pipeline/discovery/outreach reads, search, agents catalog/cost, contacts/kols/kol-database lists, mailboxes empty stub, email-templates list. Scrapers, email send, agent run, marketplace → `501 WORKERS_UNSUPPORTED`.
+Also on Workers (workspace-scoped): campaigns CRUD, pipeline/discovery/outreach reads, search, agents catalog/cost, contacts/kols/kol-database lists, mailboxes empty stub, email-templates list, marketplace list/filter/contribute (public fields only). Scrapers, email send, agent run → `501 WORKERS_UNSUPPORTED`.
 
 Bind secrets (never commit them):
 
