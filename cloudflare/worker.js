@@ -1,50 +1,17 @@
 /**
  * Cloudflare Worker entry — D1 readiness smoke surface.
  *
+ * Pure ESM (no createRequire / better-sqlite3 / pg) so Wrangler and the
+ * Workers scripts API can upload it without Node-native stubs.
+ *
  * What this proves today:
- *   - Wrangler can bind a D1 database as env.DB
- *   - server/database.js bindD1() + query/exec work under nodejs_compat
- *   - /healthz and /readyz answer without bringing up Express
+ *   - Wrangler / API can bind D1 as env.DB
+ *   - /healthz and /readyz answer against that binding
  *
- * What this does NOT do:
- *   - Host the full Express 5 app (native addons, BullMQ, long-lived
- *     schedulers, and many Node APIs still need Cloud Run or Containers)
- *   - Run JS migrations on every request (use `wrangler d1 migrations apply`
- *     + `node server/scripts/d1-migrate.js` offline)
- *
- * Wire-up for a future Express-on-Workers / Containers cutover: call
- * bindD1(env.DB) once per isolate before any route handler touches query().
+ * Shared Node DB layer (server/database.js bindD1) remains for Cloud Run,
+ * local sqlite, and `server/scripts/d1-migrate.js`. Full Express on Workers
+ * is still out of scope — see cloudflare/README.md.
  */
-
-import { createRequire } from 'node:module';
-
-// Force D1 before requiring the DB layer (wrangler [vars] also documents this,
-// but Workers vars live on `env`, not process.env, at module evaluation time).
-process.env.DATABASE_DRIVER = process.env.DATABASE_DRIVER || 'd1';
-
-const require = createRequire(import.meta.url);
-const {
-  bindD1,
-  query,
-  getDriverKind,
-  initializeDatabase,
-} = require('../server/database');
-
-let ready = false;
-let initError = null;
-
-async function ensureReady(env) {
-  if (ready) return;
-  if (!env || !env.DB) {
-    throw new Error('D1 binding env.DB is missing — check wrangler.toml [[d1_databases]]');
-  }
-  bindD1(env.DB);
-  // Baseline tables: prefer wrangler migrations in prod; initializeDatabase
-  // is idempotent (CREATE IF NOT EXISTS) and keeps local `wrangler dev`
-  // usable before the first migrations apply.
-  await initializeDatabase();
-  ready = true;
-}
 
 function json(data, status = 200) {
   return new Response(JSON.stringify(data), {
@@ -56,6 +23,17 @@ function json(data, status = 200) {
   });
 }
 
+async function pingD1(db) {
+  if (!db || typeof db.prepare !== 'function') {
+    throw new Error('D1 binding env.DB is missing — check wrangler.toml [[d1_databases]]');
+  }
+  const row = await db.prepare('SELECT 1 AS ok').first();
+  if (!row || Number(row.ok) !== 1) {
+    throw new Error('D1 SELECT 1 returned unexpected result');
+  }
+  return row;
+}
+
 export default {
   async fetch(request, env) {
     const url = new URL(request.url);
@@ -64,6 +42,7 @@ export default {
     if (path === '/health' || path === '/healthz') {
       return json({
         status: 'ok',
+        service: 'influencer',
         runtime: 'cloudflare-worker',
         driver: 'd1',
         timestamp: new Date().toISOString(),
@@ -72,24 +51,22 @@ export default {
 
     if (path === '/readyz') {
       try {
-        await ensureReady(env);
-        await query('SELECT 1 AS ok');
+        const row = await pingD1(env.DB);
         return json({
           status: 'ready',
-          checks: { database: { ok: true, kind: getDriverKind() } },
+          checks: { database: { ok: true, kind: 'd1', row } },
         });
       } catch (e) {
-        initError = e.message || String(e);
         return json({
           status: 'unready',
-          checks: { database: { ok: false, error: initError } },
+          checks: { database: { ok: false, error: e.message || String(e) } },
         }, 503);
       }
     }
 
     if (path === '/' || path === '/cf') {
       return json({
-        service: 'influencex',
+        service: 'influencer',
         mode: 'cloudflare-d1-readiness',
         endpoints: ['/healthz', '/readyz'],
         note: 'Full Express API remains on Cloud Run until Workers compatibility work lands. See cloudflare/README.md.',
