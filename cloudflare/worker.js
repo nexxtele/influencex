@@ -1,12 +1,13 @@
 /**
- * Cloudflare Worker — D1 smoke + Vite SPA static assets.
+ * Cloudflare Worker — D1 auth smoke + Vite SPA static assets.
  *
  * - `/healthz`, `/readyz` → JSON health against D1 (`env.DB`)
- * - `/api/*` → clear “API not on Workers yet” JSON (not a fake success)
+ * - `/api/auth/login|logout|me|workspaces` (+ google/status) → minimal auth API
+ * - other `/api/*` → 501 api_not_on_workers
  * - everything else → `env.ASSETS` (client/dist), SPA fallback to `/index.html`
- *
- * Pure ESM so the Workers scripts API can upload without Node createRequire.
  */
+
+import { handleAuthApi } from './auth-api.js';
 
 function json(data, status = 200) {
   return new Response(JSON.stringify(data), {
@@ -31,7 +32,6 @@ async function pingD1(db) {
 
 async function serveAssets(request, env) {
   if (!env.ASSETS || typeof env.ASSETS.fetch !== 'function') {
-    // Fallback HTML if assets binding is missing (misconfigured deploy).
     return new Response(
       `<!doctype html><html lang="en"><head><meta charset="utf-8"/><meta name="viewport" content="width=device-width,initial-scale=1"/><title>InfluenceX</title>
 <style>body{font-family:ui-sans-serif,system-ui,sans-serif;margin:0;min-height:100vh;display:grid;place-items:center;background:#0b1220;color:#e8eefc}main{max-width:36rem;padding:2rem;text-align:center}a{color:#8ec5ff}</style></head>
@@ -43,7 +43,6 @@ async function serveAssets(request, env) {
   const url = new URL(request.url);
   let res = await env.ASSETS.fetch(request);
 
-  // SPA / HashRouter: unknown paths still get the shell so the client can boot.
   if (res.status === 404 && request.method === 'GET') {
     const accept = request.headers.get('accept') || '';
     const looksLikePage = accept.includes('text/html') || !url.pathname.includes('.');
@@ -86,11 +85,19 @@ export default {
     }
 
     if (path === '/api' || path.startsWith('/api/')) {
+      const authRes = await handleAuthApi(request, env);
+      if (authRes) return authRes;
       return json({
         error: 'api_not_on_workers',
-        message: 'The InfluenceX JSON API still runs on Cloud Run. This Worker serves the SPA + D1 health checks only.',
+        message: 'This API route is not available on the Cloudflare Worker yet. Auth login/me/logout/workspaces work; other Express routes still run on Cloud Run.',
         path: url.pathname,
-        health: ['/healthz', '/readyz'],
+        available: [
+          '/api/auth/login',
+          '/api/auth/logout',
+          '/api/auth/me',
+          '/api/auth/workspaces',
+          '/api/auth/google/status',
+        ],
       }, 501);
     }
 

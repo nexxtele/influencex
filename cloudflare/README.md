@@ -12,7 +12,7 @@ are the **incremental** cutover surface for Cloudflare Workers / Pages + D1.
 | Workspace isolation (`scoped`, multitenancy) | Unchanged — same SQL contract |
 | `migrations/d1/0001_baseline.sql` | Wrangler-managed baseline (SQLite dialect) |
 | `node server/scripts/d1-migrate.js` | Applies `server/migrations.js` through the D1 adapter (local file) |
-| `cloudflare/worker.js` | Pure-ESM Worker: serves Vite `client/dist` via `ASSETS`, `/healthz`+`/readyz` on D1, `/api/*` → 501 |
+| `cloudflare/worker.js` + `auth-api.js` | SPA via `ASSETS`; D1 `/healthz`+`/readyz`; minimal `/api/auth/*` login |
 | Cloud Run / Postgres / local better-sqlite3 | Untouched default paths |
 
 ## Provision D1
@@ -42,6 +42,18 @@ npx wrangler dev
 # GET http://127.0.0.1:8787/readyz
 # Live: https://influencer.sweet-rain-dc64.workers.dev/readyz
 ```
+
+## Demo login (Workers D1 smoke)
+
+Seeded into D1 `influencer` for SPA `#/login` testing:
+
+| Field | Value |
+|---|---|
+| Email | `demo@influencex.dev` |
+| Password | `demo1234` |
+| Role | `admin` + workspace `Demo Admin's workspace` |
+
+Auth endpoints on the Worker: `POST /api/auth/login`, `GET /api/auth/me`, `POST /api/auth/logout`, `GET /api/auth/workspaces`, `GET /api/auth/google/status` (`configured: false`). Other `/api/*` routes still return 501.
 
 Bind secrets (never commit them):
 
