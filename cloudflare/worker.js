@@ -3,6 +3,7 @@
  *
  * - `/healthz`, `/readyz` → JSON health against D1 (`env.DB`)
  * - `/api/auth/*` → login/logout/me/workspaces (auth-api.js)
+ * - `/api/changelog` → public What's new (baked from docs/CHANGELOG.md)
  * - Critical post-login APIs → campaigns/pipeline/discovery/outreach/agents/… (app-api.js)
  * - other `/api/*` → 501 with honest code
  * - `/help` → searchable static HTML help (help-page.js; not SPA)
@@ -12,6 +13,7 @@
 import { handleAuthApi } from './auth-api.js';
 import { handleAppApi } from './app-api.js';
 import { helpHtmlResponse } from './help-page.js';
+import { handleChangelogApi } from './changelog-api.js';
 
 function json(data, status = 200) {
   return new Response(JSON.stringify(data), {
@@ -94,6 +96,9 @@ export default {
 
     if (path === '/api' || path.startsWith('/api/')) {
       try {
+        const changelogRes = handleChangelogApi(request, path);
+        if (changelogRes) return changelogRes;
+
         const authRes = await handleAuthApi(request, env);
         if (authRes) return authRes;
 

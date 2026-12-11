@@ -53,6 +53,10 @@ https://influencer.sweet-rain-dc64.workers.dev/help
 
 Served by the Worker at `GET /help` (not HashRouter SPA). Client-side search; `?q=` and `#section` work.
 
+## What's new (changelog)
+
+Public `GET /api/changelog` → `{ entries: [...] }` baked from `docs/CHANGELOG.md` (same shape as Express `server/changelog.js`). Powers `#/changelog` and the sidebar "New" badge. No auth.
+
 ## Demo login (Workers D1 smoke)
 
 Seeded into D1 `influencer` for SPA `#/login` testing:
