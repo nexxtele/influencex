@@ -181,3 +181,30 @@ CREATE TABLE IF NOT EXISTS scheduled_publishes (
 );
 CREATE INDEX IF NOT EXISTS idx_sched_pub_workspace ON scheduled_publishes(workspace_id);
 CREATE INDEX IF NOT EXISTS idx_sched_pub_due ON scheduled_publishes(status, scheduled_at);
+
+CREATE TABLE IF NOT EXISTS platform_connections (
+  id TEXT PRIMARY KEY,
+  workspace_id TEXT NOT NULL,
+  platform TEXT NOT NULL,
+  account_name TEXT,
+  account_id TEXT,
+  access_token TEXT,
+  refresh_token TEXT,
+  token_scope TEXT,
+  expires_at TIMESTAMP,
+  metadata TEXT DEFAULT '{}',
+  connected_by TEXT,
+  connected_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+  last_used_at TIMESTAMP,
+  UNIQUE(workspace_id, platform)
+);
+CREATE INDEX IF NOT EXISTS idx_platform_conn_workspace ON platform_connections(workspace_id);
+
+CREATE TABLE IF NOT EXISTS oauth_states (
+  state TEXT PRIMARY KEY,
+  workspace_id TEXT NOT NULL,
+  user_id TEXT NOT NULL,
+  platform TEXT NOT NULL,
+  code_verifier TEXT,
+  created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+);

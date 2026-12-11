@@ -13,6 +13,8 @@ import {
   readJson,
   newId,
   AGENT_CATALOG,
+  PUBLISH_PLATFORM_CATALOG,
+  sanitizePlatformConnection,
 } from './workspace-api.js';
 
 async function withAuth(env, request, permission, handler) {
@@ -467,6 +469,15 @@ export async function handleAppApi(request, env, path) {
     });
   }
 
+  if (method === 'POST' && path === '/api/mailboxes/oauth/gmail/init') {
+    return withAuth(env, request, 'mailbox.manage', async () => {
+      return json({
+        error: 'Gmail OAuth not configured on Workers deployment',
+        code: 'WORKERS_UNSUPPORTED',
+      }, 501);
+    });
+  }
+
   if (method === 'GET' && path === '/api/agents/runs') {
     return withAuth(env, request, 'data.read', async ({ workspace }) => {
       try {
@@ -593,6 +604,71 @@ export async function handleAppApi(request, env, path) {
     return withAuth(env, request, 'agent.run', async () => {
       return json({
         error: 'Agent execution requires Node runtime (LLM + scrapers)',
+        code: 'WORKERS_UNSUPPORTED',
+      }, 501);
+    });
+  }
+
+  // ---- Publish platforms (Connections page) ----
+  if (method === 'GET' && path === '/api/publish/platforms') {
+    return withAuth(env, request, 'data.read', async ({ workspace }) => {
+      let connectedMap = {};
+      try {
+        const { results } = await env.DB.prepare(
+          `SELECT * FROM platform_connections WHERE workspace_id = ?`
+        ).bind(workspace.id).all();
+        for (const row of results || []) {
+          connectedMap[row.platform] = sanitizePlatformConnection(row);
+        }
+      } catch {
+        connectedMap = {};
+      }
+      return json({
+        platforms: PUBLISH_PLATFORM_CATALOG.map((p) => ({
+          ...p,
+          connection: connectedMap[p.id] || null,
+        })),
+      });
+    });
+  }
+
+  if (method === 'DELETE' && path.match(/^\/api\/publish\/platforms\/[^/]+$/)) {
+    const platform = decodeURIComponent(path.split('/').pop());
+    return withAuth(env, request, 'connection.manage', async ({ workspace }) => {
+      try {
+        const result = await env.DB.prepare(
+          `DELETE FROM platform_connections WHERE workspace_id = ? AND platform = ?`
+        ).bind(workspace.id, platform).run();
+        if (!result.meta?.changes) return json({ error: 'Not connected' }, 404);
+        return json({ success: true });
+      } catch (e) {
+        return json({ error: String(e?.message || e) }, 500);
+      }
+    });
+  }
+
+  if (method === 'POST' && path.match(/^\/api\/publish\/oauth\/[^/]+\/init$/)) {
+    return withAuth(env, request, 'connection.manage', async () => {
+      return json({
+        error: 'Social OAuth connect is not configured on Workers (missing client credentials / callback host)',
+        code: 'WORKERS_UNSUPPORTED',
+      }, 501);
+    });
+  }
+
+  if (method === 'POST' && path.match(/^\/api\/publish\/connect\/[^/]+$/)) {
+    return withAuth(env, request, 'connection.manage', async () => {
+      return json({
+        error: 'API-key platform connect needs encrypted credential storage — not wired on Workers cut yet',
+        code: 'WORKERS_UNSUPPORTED',
+      }, 501);
+    });
+  }
+
+  if (method === 'POST' && path.match(/^\/api\/publish\/direct\/[^/]+$/)) {
+    return withAuth(env, request, 'content.create', async () => {
+      return json({
+        error: 'Direct publish requires platform credentials + Node publish adapters',
         code: 'WORKERS_UNSUPPORTED',
       }, 501);
     });

@@ -11,6 +11,7 @@ export const ROLE_PERMISSIONS = {
     'contact.create', 'contact.read', 'contact.update', 'contact.delete', 'contact.send',
     'data.read', 'data.write', 'data.export',
     'content.create', 'content.read', 'content.update', 'content.delete',
+    'connection.manage', 'mailbox.manage',
     'workspace.manage', 'member.invite', 'member.remove', 'settings.manage',
     'agent.run', 'agent.manage',
   ],
@@ -26,6 +27,56 @@ export const ROLE_PERMISSIONS = {
     'campaign.read', 'kol.read', 'contact.read', 'data.read', 'content.read',
   ],
 };
+
+/** Static publish platform catalog (mirrors server/publish/oauth.js listProviders; configured=false on Workers). */
+export const PUBLISH_PLATFORM_CATALOG = [
+  { id: 'twitter', label: 'X (Twitter)', kind: 'oauth', configured: false, scope: 'tweet.read tweet.write users.read offline.access', fields: null },
+  { id: 'linkedin', label: 'LinkedIn', kind: 'oauth', configured: false, scope: 'openid profile w_member_social email', fields: null },
+  { id: 'instagram', label: 'Instagram (Business)', kind: 'oauth', configured: false, scope: 'instagram_basic,instagram_content_publish,pages_show_list,pages_read_engagement', fields: null },
+  { id: 'youtube', label: 'YouTube', kind: 'oauth', configured: false, scope: 'https://www.googleapis.com/auth/youtube.upload https://www.googleapis.com/auth/youtube.readonly https://www.googleapis.com/auth/yt-analytics.readonly', fields: null },
+  { id: 'gmail', label: 'Gmail', kind: 'oauth', configured: false, scope: 'https://www.googleapis.com/auth/gmail.send https://www.googleapis.com/auth/userinfo.email openid', fields: null },
+  { id: 'tiktok', label: 'TikTok', kind: 'oauth', configured: false, scope: 'user.info.basic,video.upload,video.publish', fields: null },
+  { id: 'threads', label: 'Threads', kind: 'oauth', configured: false, scope: 'threads_basic,threads_content_publish', fields: null },
+  { id: 'facebook', label: 'Facebook (Pages)', kind: 'oauth', configured: false, scope: 'pages_show_list,pages_manage_posts,pages_read_engagement', fields: null },
+  { id: 'pinterest', label: 'Pinterest', kind: 'oauth', configured: false, scope: 'boards:read,pins:read,pins:write,user_accounts:read', fields: null },
+  { id: 'reddit', label: 'Reddit', kind: 'oauth', configured: false, scope: 'identity submit read', fields: null },
+  {
+    id: 'medium', label: 'Medium', kind: 'api_key', configured: true, scope: null,
+    fields: [{ name: 'integration_token', label: 'Integration Token', type: 'password', help: 'Create at Medium settings → Integration tokens' }],
+  },
+  {
+    id: 'ghost', label: 'Ghost', kind: 'api_key', configured: true, scope: null,
+    fields: [
+      { name: 'site_url', label: 'Ghost Site URL', type: 'text', help: 'e.g. https://yoursite.ghost.io' },
+      { name: 'admin_api_key', label: 'Admin API Key', type: 'password', help: 'Ghost Admin → Integrations' },
+    ],
+  },
+  {
+    id: 'wordpress', label: 'WordPress', kind: 'api_key', configured: true, scope: null,
+    fields: [
+      { name: 'site_url', label: 'Site URL', type: 'text', help: 'e.g. https://yoursite.com' },
+      { name: 'username', label: 'Username', type: 'text' },
+      { name: 'application_password', label: 'Application Password', type: 'password' },
+    ],
+  },
+];
+
+export function sanitizePlatformConnection(conn) {
+  if (!conn) return null;
+  const { access_token, refresh_token, metadata, ...safe } = conn;
+  let meta = {};
+  if (metadata) {
+    try { meta = typeof metadata === 'object' ? metadata : JSON.parse(metadata || '{}'); }
+    catch { meta = {}; }
+  }
+  return {
+    ...safe,
+    has_access_token: !!access_token,
+    has_refresh_token: !!refresh_token,
+    metadata_fields: Object.keys(meta).filter((k) => meta[k] != null && meta[k] !== ''),
+    site_url: meta.site_url || null,
+  };
+}
 
 export async function hashToken(token) {
   const data = new TextEncoder().encode(String(token));
