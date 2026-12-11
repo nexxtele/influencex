@@ -1,11 +1,41 @@
 const path = require('path');
 const { v4: uuidv4 } = require('uuid');
+const { createD1Helpers } = require('./db/d1-adapter');
 
 const DATABASE_URL = process.env.DATABASE_URL || '';
-const usePostgres = DATABASE_URL.startsWith('postgresql://') || DATABASE_URL.startsWith('postgres://');
+
+/**
+ * Driver selection (lowest → highest priority override):
+ *   1. postgresql:// DATABASE_URL → postgres
+ *   2. DATABASE_DRIVER=d1          → d1 (Cloudflare D1; binding via bindD1)
+ *   3. otherwise                   → sqlite (better-sqlite3 local / tests)
+ *
+ * Explicit DATABASE_DRIVER wins over URL heuristics so a Worker can set
+ * DATABASE_DRIVER=d1 without a fake connection string. Postgres still wins
+ * when DATABASE_DRIVER is unset and DATABASE_URL is a postgres URL — that
+ * keeps Cloud Run / local-pg behaviour unchanged.
+ */
+function resolveDriver() {
+  const explicit = (process.env.DATABASE_DRIVER || '').toLowerCase().trim();
+  if (explicit === 'd1' || explicit === 'postgres' || explicit === 'postgresql' || explicit === 'sqlite') {
+    if (explicit === 'postgresql') return 'postgres';
+    return explicit === 'postgres' ? 'postgres' : explicit;
+  }
+  if (DATABASE_URL.startsWith('postgresql://') || DATABASE_URL.startsWith('postgres://')) {
+    return 'postgres';
+  }
+  return 'sqlite';
+}
+
+const driver = resolveDriver();
+const usePostgres = driver === 'postgres';
+const useD1 = driver === 'd1';
+const useSqlite = driver === 'sqlite';
 
 let pool = null;
-let db = null; // SQLite fallback
+let db = null; // better-sqlite3 handle (sqlite driver only)
+let d1Binding = null; // Cloudflare D1Database (d1 driver only)
+let d1Helpers = null;
 
 if (usePostgres) {
   const { Pool } = require('pg');
@@ -51,7 +81,7 @@ if (usePostgres) {
   pool.on('error', (err) => {
     console.error('Unexpected PostgreSQL pool error:', err);
   });
-} else {
+} else if (useSqlite) {
   const Database = require('better-sqlite3');
   // SQLITE_DB_PATH lets a harness (e2e runner, integration tests) point the
   // process at a throwaway file instead of the developer's working database.
@@ -66,6 +96,40 @@ if (usePostgres) {
   // docs/E2E_REVIEW_2026-08.md (DX-3). 5s is far longer than any statement
   // we run and costs nothing when there is no contention.
   db.pragma(`busy_timeout = ${parseInt(process.env.SQLITE_BUSY_TIMEOUT_MS, 10) || 5000}`);
+}
+// d1: no connection at module load — Workers inject env.DB via bindD1().
+
+/**
+ * Attach a Cloudflare D1 binding (or a test mock that speaks the same API).
+ * Safe to call once per isolate / once at the start of a migrate script.
+ * Throws if the process is not in D1 driver mode — prevents silently
+ * swapping backends under Cloud Run / local sqlite.
+ */
+function bindD1(binding) {
+  if (!useD1) {
+    throw new Error(
+      `bindD1() called but DATABASE_DRIVER is "${driver}" (expected "d1"). ` +
+      'Set DATABASE_DRIVER=d1 in wrangler.toml [vars] or the migrate script env.'
+    );
+  }
+  d1Binding = binding;
+  d1Helpers = createD1Helpers(binding);
+  return d1Helpers;
+}
+
+function getDriverKind() {
+  return driver; // 'postgres' | 'd1' | 'sqlite'
+}
+
+function requireD1Helpers() {
+  if (!d1Helpers) {
+    throw new Error(
+      'D1 driver selected but bindD1(env.DB) has not been called yet. ' +
+      'In a Worker, call bindD1(env.DB) at the start of fetch(); ' +
+      'in scripts, bind before initializeDatabase() / runPendingMigrations().'
+    );
+  }
+  return d1Helpers;
 }
 
 // ==================== Schema ====================
@@ -644,6 +708,12 @@ async function initializeDatabase() {
       await pool.query(stmt);
     }
     console.log('PostgreSQL tables initialized');
+  } else if (useD1) {
+    const helpers = requireD1Helpers();
+    // D1 exec() accepts multiple statements; baseline also lives under
+    // migrations/d1/ for `wrangler d1 migrations apply`.
+    await helpers.exec(SQLITE_SCHEMA);
+    console.log('D1 (SQLite) tables initialized');
   } else {
     db.exec(SQLITE_SCHEMA);
     console.log('SQLite tables initialized');
@@ -703,17 +773,18 @@ async function query(sql, params = []) {
   try {
     if (usePostgres) {
       return await pool.query(pgParams(sql), params);
-    } else {
-      // SQLite: detect query type
-      const trimmed = sql.trim().toUpperCase();
-      if (trimmed.startsWith('SELECT') || trimmed.startsWith('WITH') || trimmed.startsWith('EXPLAIN')) {
-        const rows = db.prepare(sql).all(...params);
-        return { rows };
-      } else {
-        const info = db.prepare(sql).run(...params);
-        return { rows: [], rowCount: info.changes };
-      }
     }
+    if (useD1) {
+      return await requireD1Helpers().query(sql, params);
+    }
+    // SQLite: detect query type
+    const trimmed = sql.trim().toUpperCase();
+    if (trimmed.startsWith('SELECT') || trimmed.startsWith('WITH') || trimmed.startsWith('EXPLAIN')) {
+      const rows = db.prepare(sql).all(...params);
+      return { rows };
+    }
+    const info = db.prepare(sql).run(...params);
+    return { rows: [], rowCount: info.changes };
   } finally {
     recordQueryTiming(sql, Date.now() - start);
   }
@@ -726,9 +797,11 @@ async function queryOne(sql, params = []) {
     if (usePostgres) {
       const result = await pool.query(pgParams(sql), params);
       return result.rows[0];
-    } else {
-      return db.prepare(sql).get(...params);
     }
+    if (useD1) {
+      return await requireD1Helpers().queryOne(sql, params);
+    }
+    return db.prepare(sql).get(...params);
   } finally {
     recordQueryTiming(sql, Date.now() - start);
   }
@@ -741,10 +814,12 @@ async function exec(sql, params = []) {
     if (usePostgres) {
       const result = await pool.query(pgParams(sql), params);
       return { rowCount: result.rowCount };
-    } else {
-      const info = db.prepare(sql).run(...params);
-      return { rowCount: info.changes };
     }
+    if (useD1) {
+      return await requireD1Helpers().exec(sql, params);
+    }
+    const info = db.prepare(sql).run(...params);
+    return { rowCount: info.changes };
   } finally {
     recordQueryTiming(sql, Date.now() - start);
   }
@@ -771,29 +846,32 @@ async function transaction(fn) {
     } finally {
       client.release();
     }
-  } else {
-    // SQLite: use explicit BEGIN/COMMIT since the callback is async
-    // (better-sqlite3's db.transaction() only wraps sync functions)
-    db.exec('BEGIN');
-    try {
-      const txQuery = async (sql, params = []) => {
-        const trimmed = sql.trim().toUpperCase();
-        if (trimmed.startsWith('SELECT') || trimmed.startsWith('WITH')) {
-          return { rows: db.prepare(sql).all(...params) };
-        } else {
-          const info = db.prepare(sql).run(...params);
-          return { rows: [], rowCount: info.changes };
-        }
-      };
-      const txExec = txQuery;
-      const txQueryOne = async (sql, params = []) => db.prepare(sql).get(...params);
-      const result = await fn({ query: txQuery, exec: txExec, queryOne: txQueryOne });
-      db.exec('COMMIT');
-      return result;
-    } catch (e) {
-      db.exec('ROLLBACK');
-      throw e;
-    }
+  }
+
+  if (useD1) {
+    return requireD1Helpers().transaction(fn);
+  }
+
+  // SQLite: use explicit BEGIN/COMMIT since the callback is async
+  // (better-sqlite3's db.transaction() only wraps sync functions)
+  db.exec('BEGIN');
+  try {
+    const txQuery = async (sql, params = []) => {
+      const trimmed = sql.trim().toUpperCase();
+      if (trimmed.startsWith('SELECT') || trimmed.startsWith('WITH')) {
+        return { rows: db.prepare(sql).all(...params) };
+      }
+      const info = db.prepare(sql).run(...params);
+      return { rows: [], rowCount: info.changes };
+    };
+    const txExec = txQuery;
+    const txQueryOne = async (sql, params = []) => db.prepare(sql).get(...params);
+    const result = await fn({ query: txQuery, exec: txExec, queryOne: txQueryOne });
+    db.exec('COMMIT');
+    return result;
+  } catch (e) {
+    db.exec('ROLLBACK');
+    throw e;
   }
 }
 
@@ -910,6 +988,10 @@ module.exports = {
   pool,
   db,
   usePostgres,
+  useD1,
+  useSqlite,
+  getDriverKind,
+  bindD1,
   initializeDatabase,
   getQueryStats,
   query,
@@ -921,4 +1003,6 @@ module.exports = {
   assertContainsWorkspaceScope,
   extractTable,
   WORKSPACE_EXEMPT_TABLES,
+  // Exported for D1 baseline export / wrangler migrations
+  SQLITE_SCHEMA,
 };

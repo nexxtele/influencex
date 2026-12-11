@@ -1,3 +1,6 @@
+# Cloud Run image (Postgres in prod, better-sqlite3 fallback).
+# Cloudflare Workers + D1 use wrangler.toml / cloudflare/ — not this Dockerfile.
+# See cloudflare/README.md. Do not point deploy.sh at the Worker path.
 FROM node:20-slim
 
 WORKDIR /app

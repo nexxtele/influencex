@@ -1,0 +1,63 @@
+# Cloudflare + D1 readiness
+
+InfluenceX production today remains **Cloud Run + Cloud SQL (Postgres)**.
+This directory + `wrangler.toml` + the D1 driver path in `server/database.js`
+are the **incremental** cutover surface for Cloudflare Workers / Pages + D1.
+
+## What works now
+
+| Piece | Status |
+|---|---|
+| `DATABASE_DRIVER=d1` + `bindD1(env.DB)` | Shared `query` / `queryOne` / `exec` / `transaction` / `scoped()` |
+| Workspace isolation (`scoped`, multitenancy) | Unchanged — same SQL contract |
+| `migrations/d1/0001_baseline.sql` | Wrangler-managed baseline (SQLite dialect) |
+| `node server/scripts/d1-migrate.js` | Applies `server/migrations.js` through the D1 adapter (local file) |
+| `cloudflare/worker.js` | Smoke Worker: `/healthz`, `/readyz` against D1 |
+| Cloud Run / Postgres / local better-sqlite3 | Untouched default paths |
+
+## Provision D1
+
+```bash
+npx wrangler login
+npx wrangler d1 create influencex
+# Copy database_id into wrangler.toml [[d1_databases]]
+
+# Baseline DDL
+npx wrangler d1 migrations apply influencex --local
+npx wrangler d1 migrations apply influencex --remote
+
+# Optional: apply JS migrations against a local sqlite file that mirrors D1
+DATABASE_DRIVER=d1 node server/scripts/d1-migrate.js --local-file=/tmp/influencex-d1.db
+
+# Smoke Worker
+npx wrangler dev
+# GET http://127.0.0.1:8787/readyz
+```
+
+Bind secrets (never commit them):
+
+```bash
+npx wrangler secret put MAILBOX_ENCRYPTION_KEY
+npx wrangler secret put RESEND_API_KEY
+# …same names as .env.example
+```
+
+## What is still limited
+
+- **Full Express 5 app** is not hosted on Workers yet. Native / long-lived Node pieces still assume Cloud Run:
+  - `better-sqlite3` / `pg` (replaced by D1 on Workers)
+  - BullMQ + Redis (`ioredis`) job queue
+  - In-process `setInterval` schedulers (`scheduler.js`, email sync sweeps)
+  - OpenTelemetry Node SDK / some Sentry Node integrations
+  - `child_process`, filesystem-heavy paths, Apify long scrapes
+- **JS migrations** (`server/migrations.js`) are not auto-run per Worker request — apply offline via wrangler SQL + `d1-migrate.js`.
+- **D1 limits**: per-query size, row caps, no full Postgres features; keep SQL dialect-compatible (already required for sqlite↔postgres).
+- **Billing** stays removed — do not reintroduce Stripe.
+
+## Suggested cutover sequence
+
+1. Keep Cloud Run as the API origin; use this Worker only for D1 smoke / dual-run experiments.
+2. Port read-mostly routes onto Workers + D1 once the queue/scheduler story is Cloudflare Queues / Cron Triggers.
+3. Or run Express inside **Cloudflare Containers** with D1 HTTP / Hyperdrive if you need Node compatibility without a full rewrite.
+
+See also: Project store note `internal/cloudflare-d1-readiness.md` (agent design notes).

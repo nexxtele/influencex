@@ -1,0 +1,56 @@
+# InfluenceX — Cloudflare Workers + D1 readiness config.
+#
+# This does NOT replace Cloud Run / Postgres production today. It provisions
+# the Worker + D1 binding so the repo can run a smoke Worker against D1 and
+# so the shared DB layer (server/database.js) can speak D1 when
+# DATABASE_DRIVER=d1.
+#
+# Provision:
+#   npx wrangler login
+#   npx wrangler d1 create influencex
+#   # paste the returned database_id below, then:
+#   npx wrangler d1 migrations apply influencex --remote
+#   npx wrangler deploy
+#
+# Local:
+#   npx wrangler d1 migrations apply influencex --local
+#   npx wrangler dev
+#
+# Full Express on Workers is NOT claimed — see cloudflare/README.md.
+
+name = "influencex"
+main = "cloudflare/worker.js"
+compatibility_date = "2025-11-01"
+compatibility_flags = ["nodejs_compat"]
+
+# Account / route placeholders — fill in before deploy.
+# workers_dev = true
+# routes = [{ pattern = "influencexes.com/cf/*", zone_name = "influencexes.com" }]
+
+[vars]
+DATABASE_DRIVER = "d1"
+# Non-secret defaults only. Bind secrets with:
+#   npx wrangler secret put MAILBOX_ENCRYPTION_KEY
+#   npx wrangler secret put RESEND_API_KEY
+#   npx wrangler secret put ANTHROPIC_API_KEY
+# etc. Never commit real values here.
+
+# Replace Node-native DB drivers during the Worker bundle. The D1 path never
+# calls them; without aliases wrangler/esbuild would still try to pack .node
+# binaries and fail the build.
+[alias]
+"better-sqlite3" = "./cloudflare/shims/empty-native.js"
+"pg" = "./cloudflare/shims/empty-native.js"
+
+[[d1_databases]]
+binding = "DB"
+database_name = "influencex"
+# Replace after `wrangler d1 create influencex`:
+database_id = "00000000-0000-0000-0000-000000000000"
+migrations_dir = "migrations/d1"
+
+# Optional: serve the Vite SPA from Workers Sites / Assets once the API
+# surface is Workers-compatible. Keep commented until then.
+# [assets]
+# directory = "./client/dist"
+# binding = "ASSETS"
