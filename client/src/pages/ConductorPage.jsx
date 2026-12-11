@@ -510,7 +510,7 @@ export default function ConductorPage() {
       )}
 
       {currentPlan && (
-        <div className="card" style={{ marginTop: 16, borderColor: 'var(--accent)' }}>
+        <div id="conductor-proposed-plan" className="card" style={{ marginTop: 16, borderColor: 'var(--accent)' }}>
           <div className="card-header">
             <h3>{t('conductor.proposed_plan')}</h3>
             <div style={{ display: 'flex', gap: 8, alignItems: 'center' }}>
@@ -687,8 +687,28 @@ export default function ConductorPage() {
                       <button className="btn btn-secondary btn-sm" onClick={async () => {
                         try {
                           const full = await api.getConductorPlan(p.id);
-                          setInspectedPlan(full);
-                        } catch (e) { toast.error(e.message); }
+                          const planObj = full?.plan && typeof full.plan === 'object' ? full.plan : { steps: [] };
+                          // Executed plans expose stepResults → show the result card.
+                          // Pending / stub plans have steps only → open the proposed-plan UI
+                          // (otherwise View fetched successfully but rendered nothing).
+                          if (Array.isArray(planObj.stepResults) && planObj.stepResults.length > 0) {
+                            setCurrentPlan(null);
+                            setInspectedPlan({ ...full, plan: planObj });
+                          } else {
+                            setInspectedPlan(null);
+                            setGoal(full.goal || '');
+                            setCurrentPlan({
+                              planId: full.id || p.id,
+                              plan: planObj,
+                              estimate: full.estimate,
+                              cost: full.cost,
+                            });
+                            // Bring the proposed plan into view after state commits.
+                            requestAnimationFrame(() => {
+                              document.getElementById('conductor-proposed-plan')?.scrollIntoView({ behavior: 'smooth', block: 'start' });
+                            });
+                          }
+                        } catch (e) { toast.error(e.message || String(e)); }
                       }}>{t('conductor.view')}</button>
                     </td>
                   </tr>
