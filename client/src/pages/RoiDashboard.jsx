@@ -81,22 +81,73 @@ export default function RoiDashboard() {
     );
   }
 
-  const { campaign, kols, funnel, content_performance: perf, roi: roiMetrics, email_timeline: emailTimeline = [] } = roi;
+  // Guard missing nested fields (Workers stub / partial payloads must not crash).
+  const campaign = roi.campaign || {
+    id: selectedCampaignId,
+    name: selectedCampaign?.name || 'Campaign',
+    budget: 0,
+    budget_spent: 0,
+    budget_remaining: 0,
+    budget_utilization: null,
+  };
+  const kols = roi.kols || { byStatus: {}, total: 0 };
+  const funnel = {
+    total_contacts: 0,
+    drafts: 0,
+    scheduled: 0,
+    sent_or_beyond: 0,
+    delivered: 0,
+    opened: 0,
+    replied: 0,
+    bounced_or_failed: 0,
+    signed_contracts: 0,
+    content_done: 0,
+    paid: 0,
+    ...(roi.funnel || {}),
+    rates: {
+      delivery_rate: '0.0',
+      open_rate: '0.0',
+      reply_rate: '0.0',
+      bounce_rate: '0.0',
+      contract_rate: '0.0',
+      completion_rate: '0.0',
+      payment_rate: '0.0',
+      ...(roi.funnel?.rates || {}),
+    },
+  };
+  const perf = {
+    content_count: 0,
+    total_views: 0,
+    total_likes: 0,
+    total_comments: 0,
+    total_shares: 0,
+    total_engagement: 0,
+    engagement_rate: '0.00',
+    ...(roi.content_performance || {}),
+  };
+  const roiMetrics = {
+    total_spent: 0,
+    cost_per_signed_contract: null,
+    cost_per_completed: null,
+    effective_cpm: null,
+    ...(roi.roi && typeof roi.roi === 'object' ? roi.roi : {}),
+  };
+  const emailTimeline = Array.isArray(roi.email_timeline) ? roi.email_timeline : [];
   const funnelSteps = [
-    { label: t('roi.funnel_total_contacts'), value: funnel.total_contacts, rate: '100%' },
-    { label: t('roi.funnel_sent'), value: funnel.sent_or_beyond, rate: funnel.total_contacts > 0 ? ((funnel.sent_or_beyond / funnel.total_contacts) * 100).toFixed(1) + '%' : '0%' },
+    { label: t('roi.funnel_total_contacts'), value: funnel.total_contacts ?? 0, rate: '100%' },
+    { label: t('roi.funnel_sent'), value: funnel.sent_or_beyond ?? 0, rate: (funnel.total_contacts ?? 0) > 0 ? (((funnel.sent_or_beyond ?? 0) / funnel.total_contacts) * 100).toFixed(1) + '%' : '0%' },
     { label: t('roi.funnel_delivered'), value: funnel.delivered ?? 0, rate: (funnel.rates.delivery_rate ?? '0.0') + '%' },
     { label: t('roi.funnel_opened'), value: funnel.opened ?? 0, rate: (funnel.rates.open_rate ?? '0.0') + '%' },
-    { label: t('roi.funnel_replied'), value: funnel.replied, rate: funnel.rates.reply_rate + '%' },
-    { label: t('roi.funnel_contracted'), value: funnel.signed_contracts, rate: funnel.rates.contract_rate + '%' },
-    { label: t('roi.funnel_content_done'), value: funnel.content_done, rate: funnel.rates.completion_rate + '%' },
-    { label: t('roi.funnel_paid'), value: funnel.paid, rate: funnel.rates.payment_rate + '%' },
+    { label: t('roi.funnel_replied'), value: funnel.replied ?? 0, rate: (funnel.rates.reply_rate ?? '0.0') + '%' },
+    { label: t('roi.funnel_contracted'), value: funnel.signed_contracts ?? 0, rate: (funnel.rates.contract_rate ?? '0.0') + '%' },
+    { label: t('roi.funnel_content_done'), value: funnel.content_done ?? 0, rate: (funnel.rates.completion_rate ?? '0.0') + '%' },
+    { label: t('roi.funnel_paid'), value: funnel.paid ?? 0, rate: (funnel.rates.payment_rate ?? '0.0') + '%' },
   ];
 
   const kolStatusData = Object.entries(kols.byStatus || {}).map(([status, data]) => ({
     status,
-    count: data.count,
-    avgScore: parseFloat(data.avgScore) || 0,
+    count: data?.count ?? 0,
+    avgScore: parseFloat(data?.avgScore) || 0,
   }));
 
   return (

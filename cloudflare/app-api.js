@@ -408,20 +408,169 @@ export async function handleAppApi(request, env, path) {
 
   const campaignRoiMatch = path.match(/^\/api\/campaigns\/([^/]+)\/roi$/);
   if (campaignRoiMatch && method === 'GET') {
-    return withAuth(env, request, 'campaign.read', async ({ workspace }) => {
+    return withAuth(env, request, 'data.read', async ({ workspace }) => {
       const campaignId = decodeURIComponent(campaignRoiMatch[1]);
       const campaign = await env.DB.prepare(
-        `SELECT id, name FROM campaigns WHERE id = ? AND workspace_id = ?`
+        `SELECT id, name, status, budget FROM campaigns WHERE id = ? AND workspace_id = ?`
       ).bind(campaignId, workspace.id).first();
       if (!campaign) return json({ error: 'Campaign not found' }, 404);
+
+      const asNum = (v) => parseInt(v, 10) || 0;
+      const rate = (num, denom) => (denom > 0 ? ((num / denom) * 100).toFixed(1) : '0.0');
+
+      // Prefer real D1 aggregates; fall back to zeros if tables/cols missing.
+      let funnelRow = {};
+      let kolByStatus = {};
+      let contentPerf = {};
+      let timeline = [];
+      try {
+        funnelRow = await env.DB.prepare(
+          `SELECT
+             COUNT(*) as total,
+             SUM(CASE WHEN status='draft' THEN 1 ELSE 0 END) as drafts,
+             SUM(CASE WHEN scheduled_send_at IS NOT NULL AND sent_at IS NULL THEN 1 ELSE 0 END) as scheduled,
+             SUM(CASE WHEN status IN ('sent','delivered','opened','replied','bounced','failed') THEN 1 ELSE 0 END) as sent,
+             SUM(CASE WHEN status IN ('delivered','opened','replied') THEN 1 ELSE 0 END) as delivered,
+             SUM(CASE WHEN status IN ('opened','replied') THEN 1 ELSE 0 END) as opened,
+             SUM(CASE WHEN status='replied' THEN 1 ELSE 0 END) as replied,
+             SUM(CASE WHEN status IN ('bounced','failed') THEN 1 ELSE 0 END) as bounced_or_failed,
+             SUM(CASE WHEN contract_status='signed' THEN 1 ELSE 0 END) as signed,
+             SUM(CASE WHEN content_status='published' OR content_status='approved' THEN 1 ELSE 0 END) as content_done,
+             SUM(CASE WHEN payment_status='paid' THEN 1 ELSE 0 END) as paid,
+             COALESCE(SUM(payment_amount), 0) as total_spent
+           FROM contacts WHERE campaign_id = ? AND workspace_id = ?`
+        ).bind(campaignId, workspace.id).first() || {};
+      } catch { /* zero funnel */ }
+
+      try {
+        const { results: kolRows } = await env.DB.prepare(
+          `SELECT status, COUNT(*) as count, AVG(ai_score) as avg_score,
+                  SUM(followers) as total_followers, AVG(engagement_rate) as avg_engagement,
+                  SUM(avg_views) as total_avg_views, AVG(estimated_cpm) as avg_cpm
+           FROM kols WHERE campaign_id = ? AND workspace_id = ? GROUP BY status`
+        ).bind(campaignId, workspace.id).all();
+        for (const r of kolRows || []) {
+          kolByStatus[r.status] = {
+            count: asNum(r.count),
+            avgScore: r.avg_score != null ? Number(r.avg_score).toFixed(1) : null,
+            totalFollowers: asNum(r.total_followers),
+            avgEngagement: r.avg_engagement != null ? Number(r.avg_engagement).toFixed(2) : null,
+            totalAvgViews: asNum(r.total_avg_views),
+            avgCpm: r.avg_cpm != null ? Number(r.avg_cpm).toFixed(2) : null,
+          };
+        }
+      } catch { /* empty kols */ }
+
+      try {
+        contentPerf = await env.DB.prepare(
+          `SELECT
+             COUNT(*) as count,
+             COALESCE(SUM(views), 0) as total_views,
+             COALESCE(SUM(likes), 0) as total_likes,
+             COALESCE(SUM(comments), 0) as total_comments,
+             COALESCE(SUM(shares), 0) as total_shares
+           FROM content_data WHERE workspace_id = ? AND content_url IN (
+             SELECT content_url FROM contacts
+             WHERE campaign_id = ? AND workspace_id = ? AND content_url IS NOT NULL
+           )`
+        ).bind(workspace.id, campaignId, workspace.id).first() || {};
+      } catch { /* zero content */ }
+
+      try {
+        const cutoff30d = new Date(Date.now() - 30 * 24 * 60 * 60 * 1000)
+          .toISOString().slice(0, 19).replace('T', ' ');
+        const { results: tlRows } = await env.DB.prepare(
+          `SELECT date(sent_at) as day, 'sent' as kind, COUNT(*) as n
+           FROM contacts
+           WHERE campaign_id = ? AND workspace_id = ? AND sent_at IS NOT NULL AND sent_at >= ?
+           GROUP BY date(sent_at)
+           UNION ALL
+           SELECT date(reply_at) as day, 'replied' as kind, COUNT(*) as n
+           FROM contacts
+           WHERE campaign_id = ? AND workspace_id = ? AND reply_at IS NOT NULL AND reply_at >= ?
+           GROUP BY date(reply_at)`
+        ).bind(campaignId, workspace.id, cutoff30d, campaignId, workspace.id, cutoff30d).all();
+        const timelineMap = {};
+        for (const r of tlRows || []) {
+          if (!r.day) continue;
+          if (!timelineMap[r.day]) timelineMap[r.day] = { day: r.day, sent: 0, delivered: 0, opened: 0, replied: 0, failed: 0 };
+          const k = r.kind === 'bounced' ? 'failed' : r.kind;
+          timelineMap[r.day][k] = (timelineMap[r.day][k] || 0) + asNum(r.n);
+        }
+        timeline = Object.values(timelineMap).sort((a, b) => String(a.day).localeCompare(String(b.day)));
+      } catch { /* empty timeline */ }
+
+      const totalContacts = asNum(funnelRow.total);
+      const sent = asNum(funnelRow.sent);
+      const delivered = asNum(funnelRow.delivered);
+      const opened = asNum(funnelRow.opened);
+      const replied = asNum(funnelRow.replied);
+      const bouncedOrFailed = asNum(funnelRow.bounced_or_failed);
+      const signed = asNum(funnelRow.signed);
+      const contentDone = asNum(funnelRow.content_done);
+      const paid = asNum(funnelRow.paid);
+      const totalSpent = Number(funnelRow.total_spent) || 0;
+      const budget = Number(campaign.budget) || 0;
+      const totalViews = asNum(contentPerf.total_views);
+      const totalEngagement =
+        asNum(contentPerf.total_likes) + asNum(contentPerf.total_comments) + asNum(contentPerf.total_shares);
+      const effectiveCpm = totalViews > 0 && totalSpent > 0
+        ? ((totalSpent / totalViews) * 1000).toFixed(2)
+        : null;
+
+      // Express getCampaignRoi shape — every nested field the SPA reads.
       return json({
-        campaign_id: campaign.id,
-        campaign_name: campaign.name,
-        spend: 0,
-        revenue: 0,
-        roi: null,
-        contacts: { total: 0, sent: 0, opened: 0, replied: 0 },
-        note: 'ROI aggregates limited on Workers cut',
+        campaign: {
+          id: campaign.id,
+          name: campaign.name,
+          status: campaign.status || 'active',
+          budget,
+          budget_spent: totalSpent,
+          budget_remaining: Math.max(0, budget - totalSpent),
+          budget_utilization: budget > 0 ? ((totalSpent / budget) * 100).toFixed(1) : null,
+        },
+        kols: {
+          byStatus: kolByStatus,
+          total: Object.values(kolByStatus).reduce((s, x) => s + (x.count || 0), 0),
+        },
+        funnel: {
+          total_contacts: totalContacts,
+          drafts: asNum(funnelRow.drafts),
+          scheduled: asNum(funnelRow.scheduled),
+          sent_or_beyond: sent,
+          delivered,
+          opened,
+          replied,
+          bounced_or_failed: bouncedOrFailed,
+          signed_contracts: signed,
+          content_done: contentDone,
+          paid,
+          rates: {
+            delivery_rate: rate(delivered, sent),
+            open_rate: rate(opened, delivered),
+            reply_rate: rate(replied, sent),
+            bounce_rate: rate(bouncedOrFailed, sent),
+            contract_rate: rate(signed, replied),
+            completion_rate: rate(contentDone, signed),
+            payment_rate: rate(paid, contentDone),
+          },
+        },
+        content_performance: {
+          content_count: asNum(contentPerf.count),
+          total_views: totalViews,
+          total_likes: asNum(contentPerf.total_likes),
+          total_comments: asNum(contentPerf.total_comments),
+          total_shares: asNum(contentPerf.total_shares),
+          total_engagement: totalEngagement,
+          engagement_rate: totalViews > 0 ? ((totalEngagement / totalViews) * 100).toFixed(2) : '0.00',
+        },
+        roi: {
+          total_spent: totalSpent,
+          cost_per_signed_contract: signed > 0 ? (totalSpent / signed).toFixed(2) : null,
+          cost_per_completed: contentDone > 0 ? (totalSpent / contentDone).toFixed(2) : null,
+          effective_cpm: effectiveCpm,
+        },
+        email_timeline: timeline,
       });
     });
   }
