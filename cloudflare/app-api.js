@@ -1,0 +1,670 @@
+/**
+ * Critical post-login SPA APIs for Cloudflare Workers + D1.
+ * Workspace-scoped. Agent execution / scrapers / email send return 501.
+ */
+
+import {
+  json,
+  resolveSessionUser,
+  resolveWorkspace,
+  requirePermission,
+  hasPermission,
+  ROLE_PERMISSIONS,
+  readJson,
+  newId,
+  AGENT_CATALOG,
+} from './workspace-api.js';
+
+async function withAuth(env, request, permission, handler) {
+  const user = await resolveSessionUser(env, request);
+  if (!user) return json({ error: 'Unauthorized' }, 401);
+
+  const wsResult = await resolveWorkspace(env, request, user);
+  if (wsResult.error) return wsResult.error;
+
+  if (permission) {
+    const denied = requirePermission(wsResult.role, permission);
+    if (denied) return denied;
+  }
+
+  return handler({ user, workspace: wsResult.workspace, role: wsResult.role });
+}
+
+function parseMaybeJson(value) {
+  if (value == null || value === '') return value;
+  if (typeof value !== 'string') return value;
+  try {
+    return JSON.parse(value);
+  } catch {
+    return value;
+  }
+}
+
+/**
+ * @returns {Promise<Response|null>} null if not handled
+ */
+export async function handleAppApi(request, env, path) {
+  const method = request.method.toUpperCase();
+
+  // ---- Auth permissions / roles (SPA gating) ----
+  if (method === 'GET' && path === '/api/auth/permissions') {
+    return withAuth(env, request, null, async ({ role }) => {
+      const permissions = ROLE_PERMISSIONS[role] || ROLE_PERMISSIONS.viewer;
+      return json({ role, permissions });
+    });
+  }
+
+  if (method === 'GET' && path === '/api/auth/roles') {
+    return json({ roles: ['admin', 'editor', 'viewer'] });
+  }
+
+  // ---- Workspaces list / current ----
+  if (method === 'GET' && path === '/api/workspaces') {
+    return withAuth(env, request, null, async ({ user }) => {
+      const { results } = await env.DB.prepare(
+        `SELECT w.id, w.name, w.slug, w.plan, wm.role
+         FROM workspace_members wm
+         JOIN workspaces w ON w.id = wm.workspace_id
+         WHERE wm.user_id = ?
+         ORDER BY wm.joined_at ASC`
+      ).bind(user.id).all();
+      return json({ workspaces: results || [] });
+    });
+  }
+
+  if (method === 'GET' && path === '/api/workspaces/current') {
+    return withAuth(env, request, null, async ({ workspace, role }) => {
+      return json({ workspace, role });
+    });
+  }
+
+  // ---- Campaigns ----
+  if (method === 'GET' && path === '/api/campaigns') {
+    return withAuth(env, request, 'campaign.read', async ({ workspace }) => {
+      const { results } = await env.DB.prepare(
+        `SELECT * FROM campaigns WHERE workspace_id = ? ORDER BY created_at DESC`
+      ).bind(workspace.id).all();
+      const rows = (results || []).map((c) => ({
+        ...c,
+        platforms: parseMaybeJson(c.platforms) || [],
+        filter_criteria: parseMaybeJson(c.filter_criteria) || {},
+        target_platforms: parseMaybeJson(c.target_platforms) || parseMaybeJson(c.platforms) || [],
+      }));
+      return json(rows);
+    });
+  }
+
+  if (method === 'POST' && path === '/api/campaigns') {
+    return withAuth(env, request, 'campaign.create', async ({ workspace }) => {
+      const body = await readJson(request);
+      const id = newId('camp');
+      const now = new Date().toISOString();
+      const platforms = body.platforms || body.target_platforms || [];
+      await env.DB.prepare(
+        `INSERT INTO campaigns (id, workspace_id, name, description, platforms, daily_target, filter_criteria, budget, status, product_name, product_desc, target_platforms, created_at, updated_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+      ).bind(
+        id,
+        workspace.id,
+        body.name || 'Untitled campaign',
+        body.description || body.product_desc || null,
+        JSON.stringify(platforms),
+        body.daily_target ?? 10,
+        JSON.stringify(body.filter_criteria || {}),
+        body.budget ?? 0,
+        body.status || 'active',
+        body.product_name || null,
+        body.product_desc || null,
+        JSON.stringify(platforms),
+        now,
+        now
+      ).run();
+      const row = await env.DB.prepare(
+        `SELECT * FROM campaigns WHERE id = ? AND workspace_id = ?`
+      ).bind(id, workspace.id).first();
+      return json({
+        ...row,
+        platforms: parseMaybeJson(row?.platforms) || [],
+        filter_criteria: parseMaybeJson(row?.filter_criteria) || {},
+        target_platforms: parseMaybeJson(row?.target_platforms) || platforms,
+      }, 201);
+    });
+  }
+
+  const campaignMatch = path.match(/^\/api\/campaigns\/([^/]+)$/);
+  if (campaignMatch) {
+    const campaignId = decodeURIComponent(campaignMatch[1]);
+    if (method === 'GET') {
+      return withAuth(env, request, 'campaign.read', async ({ workspace }) => {
+        const row = await env.DB.prepare(
+          `SELECT * FROM campaigns WHERE id = ? AND workspace_id = ?`
+        ).bind(campaignId, workspace.id).first();
+        if (!row) return json({ error: 'Campaign not found' }, 404);
+        return json({
+          ...row,
+          platforms: parseMaybeJson(row.platforms) || [],
+          filter_criteria: parseMaybeJson(row.filter_criteria) || {},
+          target_platforms: parseMaybeJson(row.target_platforms) || parseMaybeJson(row.platforms) || [],
+        });
+      });
+    }
+    if (method === 'PUT' || method === 'PATCH') {
+      return withAuth(env, request, 'campaign.update', async ({ workspace }) => {
+        const body = await readJson(request);
+        const existing = await env.DB.prepare(
+          `SELECT id FROM campaigns WHERE id = ? AND workspace_id = ?`
+        ).bind(campaignId, workspace.id).first();
+        if (!existing) return json({ error: 'Campaign not found' }, 404);
+        const platformsJson = body.platforms != null || body.target_platforms != null
+          ? JSON.stringify(body.platforms || body.target_platforms)
+          : null;
+        await env.DB.prepare(
+          `UPDATE campaigns SET
+             name = COALESCE(?, name),
+             description = COALESCE(?, description),
+             platforms = COALESCE(?, platforms),
+             daily_target = COALESCE(?, daily_target),
+             filter_criteria = COALESCE(?, filter_criteria),
+             product_name = COALESCE(?, product_name),
+             product_desc = COALESCE(?, product_desc),
+             target_platforms = COALESCE(?, target_platforms),
+             budget = COALESCE(?, budget),
+             status = COALESCE(?, status),
+             updated_at = ?
+           WHERE id = ? AND workspace_id = ?`
+        ).bind(
+          body.name ?? null,
+          body.description ?? null,
+          platformsJson,
+          body.daily_target ?? null,
+          body.filter_criteria != null ? JSON.stringify(body.filter_criteria) : null,
+          body.product_name ?? null,
+          body.product_desc ?? null,
+          platformsJson,
+          body.budget ?? null,
+          body.status ?? null,
+          new Date().toISOString(),
+          campaignId,
+          workspace.id
+        ).run();
+        const row = await env.DB.prepare(
+          `SELECT * FROM campaigns WHERE id = ? AND workspace_id = ?`
+        ).bind(campaignId, workspace.id).first();
+        return json({
+          ...row,
+          platforms: parseMaybeJson(row?.platforms) || [],
+          filter_criteria: parseMaybeJson(row?.filter_criteria) || {},
+          target_platforms: parseMaybeJson(row?.target_platforms) || parseMaybeJson(row?.platforms) || [],
+        });
+      });
+    }
+    if (method === 'DELETE') {
+      return withAuth(env, request, 'campaign.delete', async ({ workspace }) => {
+        const result = await env.DB.prepare(
+          `DELETE FROM campaigns WHERE id = ? AND workspace_id = ?`
+        ).bind(campaignId, workspace.id).run();
+        if (!result.meta?.changes) return json({ error: 'Campaign not found' }, 404);
+        return json({ success: true });
+      });
+    }
+  }
+
+  // ---- Pipeline jobs ----
+  if (method === 'GET' && path === '/api/pipeline/jobs') {
+    return withAuth(env, request, 'contact.read', async ({ workspace }) => {
+      const { results } = await env.DB.prepare(
+        `SELECT pj.*, kd.display_name, kd.avatar_url, kd.followers, kd.engagement_rate, kd.avg_views, kd.category
+         FROM pipeline_jobs pj
+         LEFT JOIN kol_database kd ON pj.kol_database_id = kd.id
+         WHERE pj.workspace_id = ?
+         ORDER BY pj.created_at DESC`
+      ).bind(workspace.id).all();
+      return json(results || []);
+    });
+  }
+
+  const pipelineJobMatch = path.match(/^\/api\/pipeline\/jobs\/([^/]+)$/);
+  if (pipelineJobMatch && method === 'GET') {
+    const jobId = decodeURIComponent(pipelineJobMatch[1]);
+    return withAuth(env, request, 'contact.read', async ({ workspace }) => {
+      const job = await env.DB.prepare(
+        `SELECT pj.*, kd.display_name, kd.avatar_url, kd.followers, kd.engagement_rate, kd.avg_views, kd.category, kd.bio, kd.email as kol_email
+         FROM pipeline_jobs pj
+         LEFT JOIN kol_database kd ON pj.kol_database_id = kd.id
+         WHERE pj.id = ? AND pj.workspace_id = ?`
+      ).bind(jobId, workspace.id).first();
+      if (!job) return json({ error: 'Job not found' }, 404);
+      if (job.scrape_result) job.scrape_result = parseMaybeJson(job.scrape_result);
+      return json(job);
+    });
+  }
+
+  // ---- Discovery ----
+  if (method === 'GET' && path === '/api/discovery/platforms') {
+    return withAuth(env, request, 'data.read', async () => {
+      return json({
+        platforms: [
+          { id: 'youtube', configured: false, requires: 'YOUTUBE_API_KEY' },
+          { id: 'instagram', configured: false, requires: 'APIFY_TOKEN' },
+          { id: 'tiktok', configured: false, requires: 'APIFY_TOKEN' },
+        ],
+      });
+    });
+  }
+
+  if (method === 'GET' && path === '/api/discovery/jobs') {
+    return withAuth(env, request, 'data.read', async ({ workspace }) => {
+      const { results } = await env.DB.prepare(
+        `SELECT * FROM discovery_jobs WHERE workspace_id = ? ORDER BY created_at DESC LIMIT 50`
+      ).bind(workspace.id).all();
+      return json(results || []);
+    });
+  }
+
+  if (method === 'POST' && path === '/api/discovery/search') {
+    return withAuth(env, request, 'data.write', async () => {
+      return json({
+        error: 'Discovery search requires scrapers/Apify — not available on Workers',
+        code: 'WORKERS_UNSUPPORTED',
+        hint: 'Run discovery on Node/Cloud Run or Containers',
+      }, 501);
+    });
+  }
+
+  // ---- Email queue stats (no BullMQ on Workers — empty-safe) ----
+  if (method === 'GET' && path === '/api/email-queue/stats') {
+    return withAuth(env, request, 'contact.read', async () => {
+      return json({
+        waiting: 0,
+        active: 0,
+        completed: 0,
+        failed: 0,
+        delayed: 0,
+        paused: 0,
+        runtime: 'workers',
+        note: 'In-process/BullMQ queue not available on Workers',
+      });
+    });
+  }
+
+  // ---- Outreach tasks ----
+  if (method === 'GET' && path === '/api/outreach/tasks') {
+    return withAuth(env, request, 'contact.read', async ({ workspace }) => {
+      try {
+        const pending = await env.DB.prepare(
+          `SELECT c.id, c.status, c.send_error, c.bounce_reason, c.sent_at, c.delivered_at,
+                  c.last_opened_at, c.reply_at, c.send_attempts, c.email_subject,
+                  c.last_send_attempt_at, c.campaign_id,
+                  k.display_name, k.username, k.email as kol_email, k.platform, k.avatar_url,
+                  cam.name as campaign_name
+           FROM contacts c
+           JOIN kols k ON c.kol_id = k.id AND k.workspace_id = c.workspace_id
+           LEFT JOIN campaigns cam ON c.campaign_id = cam.id
+           WHERE c.workspace_id = ?
+             AND c.status IN ('pending', 'sending', 'failed', 'bounced')
+           ORDER BY c.created_at DESC
+           LIMIT 100`
+        ).bind(workspace.id).all();
+        const scheduled = await env.DB.prepare(
+          `SELECT c.id, c.status, c.email_subject, c.scheduled_send_at, c.campaign_id,
+                  k.display_name, k.username, k.email as kol_email, k.platform, k.avatar_url,
+                  cam.name as campaign_name
+           FROM contacts c
+           JOIN kols k ON c.kol_id = k.id AND k.workspace_id = c.workspace_id
+           LEFT JOIN campaigns cam ON c.campaign_id = cam.id
+           WHERE c.workspace_id = ?
+             AND c.scheduled_send_at IS NOT NULL
+             AND c.sent_at IS NULL
+           ORDER BY c.scheduled_send_at ASC
+           LIMIT 100`
+        ).bind(workspace.id).all();
+        const recent = await env.DB.prepare(
+          `SELECT c.id, c.status, c.sent_at, c.delivered_at, c.first_opened_at, c.last_opened_at,
+                  c.reply_at, c.email_subject, c.campaign_id,
+                  k.display_name, k.username, k.email as kol_email, k.platform, k.avatar_url,
+                  cam.name as campaign_name
+           FROM contacts c
+           JOIN kols k ON c.kol_id = k.id AND k.workspace_id = c.workspace_id
+           LEFT JOIN campaigns cam ON c.campaign_id = cam.id
+           WHERE c.workspace_id = ?
+             AND c.status IN ('sent', 'delivered', 'opened')
+           ORDER BY c.created_at DESC
+           LIMIT 30`
+        ).bind(workspace.id).all();
+        return json({
+          pending: pending.results || [],
+          scheduled: scheduled.results || [],
+          recent: recent.results || [],
+        });
+      } catch (e) {
+        // Tables/columns may still be incomplete — return empty boards so SPA loads
+        return json({ pending: [], scheduled: [], recent: [], warning: String(e?.message || e) });
+      }
+    });
+  }
+
+  // ---- Contacts / KOLs (list) ----
+  if (method === 'GET' && path === '/api/contacts') {
+    return withAuth(env, request, 'contact.read', async ({ workspace }) => {
+      const { results } = await env.DB.prepare(
+        `SELECT c.*, k.display_name, k.username, k.email as kol_email, k.platform, k.avatar_url
+         FROM contacts c
+         LEFT JOIN kols k ON c.kol_id = k.id AND k.workspace_id = c.workspace_id
+         WHERE c.workspace_id = ?
+         ORDER BY c.created_at DESC
+         LIMIT 200`
+      ).bind(workspace.id).all();
+      return json(results || []);
+    });
+  }
+
+  if (method === 'GET' && path === '/api/kols') {
+    return withAuth(env, request, 'kol.read', async ({ workspace }) => {
+      const { results } = await env.DB.prepare(
+        `SELECT * FROM kols WHERE workspace_id = ? ORDER BY created_at DESC LIMIT 200`
+      ).bind(workspace.id).all();
+      return json(results || []);
+    });
+  }
+
+  if (method === 'GET' && path === '/api/kol-database') {
+    return withAuth(env, request, 'data.read', async ({ workspace }) => {
+      const { results } = await env.DB.prepare(
+        `SELECT * FROM kol_database WHERE workspace_id = ? ORDER BY followers DESC LIMIT 200`
+      ).bind(workspace.id).all();
+      return json(results || []);
+    });
+  }
+
+  if (method === 'GET' && path === '/api/kol-database/api-status') {
+    return withAuth(env, request, 'data.read', async () => {
+      return json({
+        youtube: { configured: false },
+        apify: { configured: false },
+        hunter: { configured: false },
+        runtime: 'workers',
+        note: 'Scrapers unavailable on Workers',
+      });
+    });
+  }
+
+  // Campaign-scoped KOLs / contacts
+  const campaignKolsMatch = path.match(/^\/api\/campaigns\/([^/]+)\/kols$/);
+  if (campaignKolsMatch && method === 'GET') {
+    const campaignId = decodeURIComponent(campaignKolsMatch[1]);
+    return withAuth(env, request, 'kol.read', async ({ workspace }) => {
+      const { results } = await env.DB.prepare(
+        `SELECT * FROM kols WHERE workspace_id = ? AND campaign_id = ? ORDER BY collected_at DESC`
+      ).bind(workspace.id, campaignId).all();
+      const kols = (results || []).map((k) => ({
+        ...k,
+        contact_info: parseMaybeJson(k.contact_info) || {},
+      }));
+      return json(kols);
+    });
+  }
+
+  const campaignRoiMatch = path.match(/^\/api\/campaigns\/([^/]+)\/roi$/);
+  if (campaignRoiMatch && method === 'GET') {
+    return withAuth(env, request, 'campaign.read', async ({ workspace }) => {
+      const campaignId = decodeURIComponent(campaignRoiMatch[1]);
+      const campaign = await env.DB.prepare(
+        `SELECT id, name FROM campaigns WHERE id = ? AND workspace_id = ?`
+      ).bind(campaignId, workspace.id).first();
+      if (!campaign) return json({ error: 'Campaign not found' }, 404);
+      return json({
+        campaign_id: campaign.id,
+        campaign_name: campaign.name,
+        spend: 0,
+        revenue: 0,
+        roi: null,
+        contacts: { total: 0, sent: 0, opened: 0, replied: 0 },
+        note: 'ROI aggregates limited on Workers cut',
+      });
+    });
+  }
+
+  const campaignContactsMatch = path.match(/^\/api\/campaigns\/([^/]+)\/contacts$/);
+  if (campaignContactsMatch && method === 'GET') {
+    const campaignId = decodeURIComponent(campaignContactsMatch[1]);
+    return withAuth(env, request, 'contact.read', async ({ workspace }) => {
+      const { results } = await env.DB.prepare(
+        `SELECT c.*, k.display_name, k.username, k.email as kol_email, k.platform, k.avatar_url
+         FROM contacts c
+         LEFT JOIN kols k ON c.kol_id = k.id AND k.workspace_id = c.workspace_id
+         WHERE c.workspace_id = ? AND c.campaign_id = ?
+         ORDER BY c.created_at DESC`
+      ).bind(workspace.id, campaignId).all();
+      return json(results || []);
+    });
+  }
+
+  if (method === 'GET' && path === '/api/data/content') {
+    return withAuth(env, request, 'data.read', async ({ workspace }) => {
+      try {
+        const { results } = await env.DB.prepare(
+          `SELECT * FROM content_data WHERE workspace_id = ? ORDER BY publish_date DESC LIMIT 200`
+        ).bind(workspace.id).all();
+        return json(results || []);
+      } catch {
+        return json([]);
+      }
+    });
+  }
+
+  if (method === 'GET' && path === '/api/mailboxes') {
+    return withAuth(env, request, 'data.read', async () => {
+      return json({
+        items: [],
+        envFallback: { hasResend: false, hasSmtp: false, fromEmail: null },
+      });
+    });
+  }
+
+  if (method === 'GET' && path === '/api/mailboxes/oauth/gmail/status') {
+    return withAuth(env, request, 'data.read', async () => {
+      return json({ configured: false });
+    });
+  }
+
+  if (method === 'GET' && path === '/api/agents/runs') {
+    return withAuth(env, request, 'data.read', async ({ workspace }) => {
+      try {
+        const { results } = await env.DB.prepare(
+          `SELECT * FROM agent_runs WHERE workspace_id = ? ORDER BY started_at DESC LIMIT 50`
+        ).bind(workspace.id).all();
+        return json({ runs: results || [] });
+      } catch {
+        return json({ runs: [] });
+      }
+    });
+  }
+
+  if (method === 'GET' && path === '/api/conductor/plans') {
+    return withAuth(env, request, 'data.read', async ({ workspace }) => {
+      try {
+        const { results } = await env.DB.prepare(
+          `SELECT * FROM conductor_plans WHERE workspace_id = ? ORDER BY created_at DESC LIMIT 50`
+        ).bind(workspace.id).all();
+        return json(results || []);
+      } catch {
+        return json([]);
+      }
+    });
+  }
+
+  // ---- Global search ----
+  if (method === 'GET' && path === '/api/search') {
+    return withAuth(env, request, 'data.read', async ({ workspace }) => {
+      const url = new URL(request.url);
+      const q = String(url.searchParams.get('q') || '').trim();
+      if (!q) return json({ kols: [], contacts: [], campaigns: [] });
+      const like = `%${q.replace(/[%_]/g, '')}%`;
+      const limit = Math.min(parseInt(url.searchParams.get('limit') || '5', 10) || 5, 20);
+
+      const [kols, contacts, campaigns] = await Promise.all([
+        env.DB.prepare(
+          `SELECT id, platform, username, display_name, followers
+           FROM kol_database
+           WHERE workspace_id = ?
+             AND (LOWER(IFNULL(username,'')) LIKE LOWER(?) OR LOWER(IFNULL(display_name,'')) LIKE LOWER(?))
+           ORDER BY followers DESC
+           LIMIT ?`
+        ).bind(workspace.id, like, like, limit).all().then((r) => r.results || []).catch(() => []),
+        env.DB.prepare(
+          `SELECT c.id, c.kol_id, k.username AS kol_username, k.email AS kol_email, c.status, c.campaign_id
+           FROM contacts c
+           JOIN kols k ON k.id = c.kol_id AND k.workspace_id = c.workspace_id
+           WHERE c.workspace_id = ?
+             AND (LOWER(IFNULL(k.username,'')) LIKE LOWER(?) OR LOWER(IFNULL(k.email,'')) LIKE LOWER(?) OR LOWER(IFNULL(k.display_name,'')) LIKE LOWER(?))
+           ORDER BY c.created_at DESC
+           LIMIT ?`
+        ).bind(workspace.id, like, like, like, limit).all().then((r) => r.results || []).catch(() => []),
+        env.DB.prepare(
+          `SELECT id, name, status
+           FROM campaigns
+           WHERE workspace_id = ? AND LOWER(IFNULL(name,'')) LIKE LOWER(?)
+           ORDER BY created_at DESC
+           LIMIT ?`
+        ).bind(workspace.id, like, limit).all().then((r) => r.results || []).catch(() => []),
+      ]);
+
+      return json({ kols, contacts, campaigns });
+    });
+  }
+
+  // ---- Agents (catalog + cost; no execution) ----
+  if (method === 'GET' && path === '/api/agents') {
+    return withAuth(env, request, 'data.read', async () => {
+      return json({ agents: AGENT_CATALOG });
+    });
+  }
+
+  if (method === 'GET' && path === '/api/agents/cost') {
+    return withAuth(env, request, 'data.read', async ({ workspace }) => {
+      try {
+        const dayStart = new Date();
+        dayStart.setUTCHours(0, 0, 0, 0);
+        const dayEnd = new Date(dayStart);
+        dayEnd.setUTCDate(dayEnd.getUTCDate() + 1);
+        const all = await env.DB.prepare(
+          `SELECT COUNT(*) as runs, COALESCE(SUM(cost_usd_cents),0) as cents,
+                  COALESCE(SUM(input_tokens),0) as in_t, COALESCE(SUM(output_tokens),0) as out_t
+           FROM agent_runs WHERE workspace_id = ?`
+        ).bind(workspace.id).first();
+        const todayRow = await env.DB.prepare(
+          `SELECT COUNT(*) as runs, COALESCE(SUM(cost_usd_cents),0) as cents
+           FROM agent_runs WHERE workspace_id = ? AND started_at >= ? AND started_at < ?`
+        ).bind(workspace.id, dayStart.toISOString(), dayEnd.toISOString()).first();
+        const byAgent = await env.DB.prepare(
+          `SELECT agent_id, COUNT(*) as runs, COALESCE(SUM(cost_usd_cents),0) as cents
+           FROM agent_runs WHERE workspace_id = ? GROUP BY agent_id ORDER BY cents DESC`
+        ).bind(workspace.id).all();
+        return json({
+          lifetime: {
+            runs: parseInt(all?.runs, 10) || 0,
+            usdCents: parseInt(all?.cents, 10) || 0,
+            inputTokens: parseInt(all?.in_t, 10) || 0,
+            outputTokens: parseInt(all?.out_t, 10) || 0,
+          },
+          today: {
+            runs: parseInt(todayRow?.runs, 10) || 0,
+            usdCents: parseInt(todayRow?.cents, 10) || 0,
+          },
+          byAgent: (byAgent.results || []).map((r) => ({
+            agent_id: r.agent_id,
+            runs: parseInt(r.runs, 10) || 0,
+            usdCents: parseInt(r.cents, 10) || 0,
+          })),
+          llmStats: { note: 'LLM stats unavailable on Workers cut' },
+        });
+      } catch {
+        return json({
+          lifetime: { runs: 0, usdCents: 0, inputTokens: 0, outputTokens: 0 },
+          today: { runs: 0, usdCents: 0 },
+          byAgent: [],
+          llmStats: {},
+        });
+      }
+    });
+  }
+
+  if (method === 'POST' && path.match(/^\/api\/agents\/[^/]+\/run$/)) {
+    return withAuth(env, request, 'agent.run', async () => {
+      return json({
+        error: 'Agent execution requires Node runtime (LLM + scrapers)',
+        code: 'WORKERS_UNSUPPORTED',
+      }, 501);
+    });
+  }
+
+  // ---- Content / brand voices / inbox empty-safe stubs ----
+  if (method === 'GET' && path === '/api/content-pieces') {
+    return withAuth(env, request, 'data.read', async ({ workspace }) => {
+      try {
+        const { results } = await env.DB.prepare(
+          `SELECT * FROM content_pieces WHERE workspace_id = ? ORDER BY created_at DESC LIMIT 100`
+        ).bind(workspace.id).all();
+        return json(results || []);
+      } catch {
+        return json([]);
+      }
+    });
+  }
+
+  if (method === 'GET' && path === '/api/brand-voices') {
+    return withAuth(env, request, 'data.read', async ({ workspace }) => {
+      try {
+        const { results } = await env.DB.prepare(
+          `SELECT * FROM brand_voices WHERE workspace_id = ? ORDER BY created_at DESC`
+        ).bind(workspace.id).all();
+        return json(results || []);
+      } catch {
+        return json([]);
+      }
+    });
+  }
+
+  if (method === 'GET' && path === '/api/inbox') {
+    return withAuth(env, request, 'data.read', async ({ workspace }) => {
+      try {
+        const { results } = await env.DB.prepare(
+          `SELECT * FROM inbox_messages WHERE workspace_id = ? ORDER BY created_at DESC LIMIT 100`
+        ).bind(workspace.id).all();
+        return json(results || []);
+      } catch {
+        return json([]);
+      }
+    });
+  }
+
+  if (method === 'GET' && (path === '/api/email-templates' || path === '/api/email-templates/all')) {
+    return withAuth(env, request, 'contact.read', async ({ workspace }) => {
+      try {
+        const { results } = await env.DB.prepare(
+          `SELECT * FROM email_templates WHERE workspace_id = ? OR is_builtin = 1 ORDER BY name ASC`
+        ).bind(workspace.id).all();
+        return json(results || []);
+      } catch {
+        return json([]);
+      }
+    });
+  }
+
+  // Explicit 501 for known write/side-effect routes that need Node
+  const nodeOnly = [
+    [/^\/api\/pipeline\/process/, 'Pipeline scrape/write needs Node'],
+    [/^\/api\/pipeline\/jobs\/[^/]+\/approve/, 'Email send needs job queue'],
+    [/^\/api\/contacts\/[^/]+\/send/, 'Email send needs job queue'],
+    [/^\/api\/webhooks\//, 'Webhooks need durable Node workers'],
+  ];
+  for (const [re, msg] of nodeOnly) {
+    if (re.test(path)) {
+      return json({ error: msg, code: 'WORKERS_UNSUPPORTED' }, 501);
+    }
+  }
+
+  return null;
+}
+
+export { hasPermission };

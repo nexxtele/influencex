@@ -12,8 +12,10 @@ are the **incremental** cutover surface for Cloudflare Workers / Pages + D1.
 | Workspace isolation (`scoped`, multitenancy) | Unchanged — same SQL contract |
 | `migrations/d1/0001_baseline.sql` | Wrangler-managed baseline (SQLite dialect) |
 | `node server/scripts/d1-migrate.js` | Applies `server/migrations.js` through the D1 adapter (local file) |
-| `cloudflare/worker.js` + `auth-api.js` | SPA via `ASSETS`; D1 `/healthz`+`/readyz`; minimal `/api/auth/*` login |
+| `cloudflare/worker.js` + `auth-api.js` + `app-api.js` | SPA via `ASSETS`; D1 health; auth + post-login read/write APIs (campaigns, pipeline, discovery lists, outreach, agents catalog, search, …) |
+| `migrations/d1/0002_workspace_and_v2.sql` | `workspace_id` + SPA v2 tables (apply remote via wrangler or API) |
 | Cloud Run / Postgres / local better-sqlite3 | Untouched default paths |
+| Compatibility matrix | `/cursor/stores/self/internal/workers-d1-compatibility.md` (agent store) |
 
 ## Provision D1
 
@@ -53,7 +55,9 @@ Seeded into D1 `influencer` for SPA `#/login` testing:
 | Password | `demo1234` |
 | Role | `admin` + workspace `Demo Admin's workspace` |
 
-Auth endpoints on the Worker: `POST /api/auth/login`, `GET /api/auth/me`, `POST /api/auth/logout`, `GET /api/auth/workspaces`, `GET /api/auth/google/status` (`configured: false`). Other `/api/*` routes still return 501.
+Auth: `POST /api/auth/login`, `GET /api/auth/me`, `POST /api/auth/logout`, `GET /api/auth/workspaces`, `GET /api/auth/permissions|roles`, Google status stub.
+
+Also on Workers (workspace-scoped): campaigns CRUD, pipeline/discovery/outreach reads, search, agents catalog/cost, contacts/kols/kol-database lists, mailboxes empty stub, email-templates list. Scrapers, email send, agent run, marketplace → `501 WORKERS_UNSUPPORTED`.
 
 Bind secrets (never commit them):
 
