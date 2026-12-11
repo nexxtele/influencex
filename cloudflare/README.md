@@ -17,14 +17,22 @@ are the **incremental** cutover surface for Cloudflare Workers / Pages + D1.
 
 ## Provision D1
 
+Live smoke (already provisioned):
+
+| Resource | Value |
+|---|---|
+| Worker | `influencer` → https://influencer.sweet-rain-dc64.workers.dev |
+| D1 | `influencer` / `46885502-c6ee-4391-b9c0-bba4b9220e57` |
+| Account | `809c859ae3b94319d310fa07ee630432` |
+
 ```bash
 npx wrangler login
-npx wrangler d1 create influencex
-# Copy database_id into wrangler.toml [[d1_databases]]
+# D1 + Worker already exist — ids are in wrangler.toml. To recreate elsewhere:
+#   npx wrangler d1 create influencer
 
 # Baseline DDL
-npx wrangler d1 migrations apply influencex --local
-npx wrangler d1 migrations apply influencex --remote
+npx wrangler d1 migrations apply influencer --local
+npx wrangler d1 migrations apply influencer --remote
 
 # Optional: apply JS migrations against a local sqlite file that mirrors D1
 DATABASE_DRIVER=d1 node server/scripts/d1-migrate.js --local-file=/tmp/influencex-d1.db
@@ -32,6 +40,7 @@ DATABASE_DRIVER=d1 node server/scripts/d1-migrate.js --local-file=/tmp/influence
 # Smoke Worker
 npx wrangler dev
 # GET http://127.0.0.1:8787/readyz
+# Live: https://influencer.sweet-rain-dc64.workers.dev/readyz
 ```
 
 Bind secrets (never commit them):

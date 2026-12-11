@@ -16,7 +16,7 @@
     "rotate-mailbox-key": "node server/scripts/rotate-mailbox-key.js",
     "d1:migrate": "node server/scripts/d1-migrate.js",
     "cf:dev": "npx wrangler dev",
-    "cf:d1:apply:local": "npx wrangler d1 migrations apply influencex --local"
+    "cf:d1:apply:local": "npx wrangler d1 migrations apply influencer --local"
   },
   "keywords": [
     "kol",

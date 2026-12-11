@@ -5,26 +5,23 @@
 # so the shared DB layer (server/database.js) can speak D1 when
 # DATABASE_DRIVER=d1.
 #
-# Provision:
-#   npx wrangler login
-#   npx wrangler d1 create influencex
-#   # paste the returned database_id below, then:
-#   npx wrangler d1 migrations apply influencex --remote
-#   npx wrangler deploy
+# Live smoke (account 809c859ae3b94319d310fa07ee630432):
+#   Worker:  https://influencer.sweet-rain-dc64.workers.dev
+#   D1:      influencer / 46885502-c6ee-4391-b9c0-bba4b9220e57
 #
 # Local:
-#   npx wrangler d1 migrations apply influencex --local
+#   npx wrangler d1 migrations apply influencer --local
 #   npx wrangler dev
 #
 # Full Express on Workers is NOT claimed — see cloudflare/README.md.
 
-name = "influencex"
+name = "influencer"
 main = "cloudflare/worker.js"
 compatibility_date = "2025-11-01"
 compatibility_flags = ["nodejs_compat"]
 
-# Account / route placeholders — fill in before deploy.
-# workers_dev = true
+# Account / route placeholders — custom routes optional; workers.dev is live.
+workers_dev = true
 # routes = [{ pattern = "influencexes.com/cf/*", zone_name = "influencexes.com" }]
 
 [vars]
@@ -44,9 +41,8 @@ DATABASE_DRIVER = "d1"
 
 [[d1_databases]]
 binding = "DB"
-database_name = "influencex"
-# Replace after `wrangler d1 create influencex`:
-database_id = "00000000-0000-0000-0000-000000000000"
+database_name = "influencer"
+database_id = "46885502-c6ee-4391-b9c0-bba4b9220e57"
 migrations_dir = "migrations/d1"
 
 # Optional: serve the Vite SPA from Workers Sites / Assets once the API
