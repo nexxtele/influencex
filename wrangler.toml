@@ -45,8 +45,10 @@ database_name = "influencer"
 database_id = "46885502-c6ee-4391-b9c0-bba4b9220e57"
 migrations_dir = "migrations/d1"
 
-# Optional: serve the Vite SPA from Workers Sites / Assets once the API
-# surface is Workers-compatible. Keep commented until then.
-# [assets]
-# directory = "./client/dist"
-# binding = "ASSETS"
+# Vite SPA (HashRouter). Build with: cd client && npm ci && npx vite build
+[assets]
+directory = "./client/dist"
+binding = "ASSETS"
+# Let the Worker handle /api + health before assets; SPA shell for the rest.
+not_found_handling = "single-page-application"
+run_worker_first = true

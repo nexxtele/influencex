@@ -12,7 +12,7 @@ are the **incremental** cutover surface for Cloudflare Workers / Pages + D1.
 | Workspace isolation (`scoped`, multitenancy) | Unchanged — same SQL contract |
 | `migrations/d1/0001_baseline.sql` | Wrangler-managed baseline (SQLite dialect) |
 | `node server/scripts/d1-migrate.js` | Applies `server/migrations.js` through the D1 adapter (local file) |
-| `cloudflare/worker.js` | Pure-ESM smoke Worker: `/healthz`, `/readyz` against `env.DB` (no `createRequire`) |
+| `cloudflare/worker.js` | Pure-ESM Worker: serves Vite `client/dist` via `ASSETS`, `/healthz`+`/readyz` on D1, `/api/*` → 501 |
 | Cloud Run / Postgres / local better-sqlite3 | Untouched default paths |
 
 ## Provision D1

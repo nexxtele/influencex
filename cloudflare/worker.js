@@ -1,16 +1,11 @@
 /**
- * Cloudflare Worker entry — D1 readiness smoke surface.
+ * Cloudflare Worker — D1 smoke + Vite SPA static assets.
  *
- * Pure ESM (no createRequire / better-sqlite3 / pg) so Wrangler and the
- * Workers scripts API can upload it without Node-native stubs.
+ * - `/healthz`, `/readyz` → JSON health against D1 (`env.DB`)
+ * - `/api/*` → clear “API not on Workers yet” JSON (not a fake success)
+ * - everything else → `env.ASSETS` (client/dist), SPA fallback to `/index.html`
  *
- * What this proves today:
- *   - Wrangler / API can bind D1 as env.DB
- *   - /healthz and /readyz answer against that binding
- *
- * Shared Node DB layer (server/database.js bindD1) remains for Cloud Run,
- * local sqlite, and `server/scripts/d1-migrate.js`. Full Express on Workers
- * is still out of scope — see cloudflare/README.md.
+ * Pure ESM so the Workers scripts API can upload without Node createRequire.
  */
 
 function json(data, status = 200) {
@@ -32,6 +27,32 @@ async function pingD1(db) {
     throw new Error('D1 SELECT 1 returned unexpected result');
   }
   return row;
+}
+
+async function serveAssets(request, env) {
+  if (!env.ASSETS || typeof env.ASSETS.fetch !== 'function') {
+    // Fallback HTML if assets binding is missing (misconfigured deploy).
+    return new Response(
+      `<!doctype html><html lang="en"><head><meta charset="utf-8"/><meta name="viewport" content="width=device-width,initial-scale=1"/><title>InfluenceX</title>
+<style>body{font-family:ui-sans-serif,system-ui,sans-serif;margin:0;min-height:100vh;display:grid;place-items:center;background:#0b1220;color:#e8eefc}main{max-width:36rem;padding:2rem;text-align:center}a{color:#8ec5ff}</style></head>
+<body><main><h1>InfluenceX</h1><p>Static assets binding is not configured on this Worker.</p><p><a href="/healthz">/healthz</a> · <a href="/readyz">/readyz</a></p></main></body></html>`,
+      { status: 200, headers: { 'content-type': 'text/html; charset=utf-8' } }
+    );
+  }
+
+  const url = new URL(request.url);
+  let res = await env.ASSETS.fetch(request);
+
+  // SPA / HashRouter: unknown paths still get the shell so the client can boot.
+  if (res.status === 404 && request.method === 'GET') {
+    const accept = request.headers.get('accept') || '';
+    const looksLikePage = accept.includes('text/html') || !url.pathname.includes('.');
+    if (looksLikePage) {
+      const indexReq = new Request(new URL('/index.html', url.origin), request);
+      res = await env.ASSETS.fetch(indexReq);
+    }
+  }
+  return res;
 }
 
 export default {
@@ -64,15 +85,15 @@ export default {
       }
     }
 
-    if (path === '/' || path === '/cf') {
+    if (path === '/api' || path.startsWith('/api/')) {
       return json({
-        service: 'influencer',
-        mode: 'cloudflare-d1-readiness',
-        endpoints: ['/healthz', '/readyz'],
-        note: 'Full Express API remains on Cloud Run until Workers compatibility work lands. See cloudflare/README.md.',
-      });
+        error: 'api_not_on_workers',
+        message: 'The InfluenceX JSON API still runs on Cloud Run. This Worker serves the SPA + D1 health checks only.',
+        path: url.pathname,
+        health: ['/healthz', '/readyz'],
+      }, 501);
     }
 
-    return json({ error: 'not_found', path }, 404);
+    return serveAssets(request, env);
   },
 };
