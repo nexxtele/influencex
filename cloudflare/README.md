@@ -45,6 +45,14 @@ npx wrangler dev
 # Live: https://influencer.sweet-rain-dc64.workers.dev/readyz
 ```
 
+## Help page
+
+Searchable step-by-step HTML (from `docs/USER_GUIDE.md` + `docs/USER_MANUAL.md` + demo notes):
+
+https://influencer.sweet-rain-dc64.workers.dev/help
+
+Served by the Worker at `GET /help` (not HashRouter SPA). Client-side search; `?q=` and `#section` work.
+
 ## Demo login (Workers D1 smoke)
 
 Seeded into D1 `influencer` for SPA `#/login` testing:

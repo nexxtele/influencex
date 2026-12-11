@@ -5,11 +5,13 @@
  * - `/api/auth/*` → login/logout/me/workspaces (auth-api.js)
  * - Critical post-login APIs → campaigns/pipeline/discovery/outreach/agents/… (app-api.js)
  * - other `/api/*` → 501 with honest code
+ * - `/help` → searchable static HTML help (help-page.js; not SPA)
  * - everything else → `env.ASSETS` (client/dist), SPA fallback to `/index.html`
  */
 
 import { handleAuthApi } from './auth-api.js';
 import { handleAppApi } from './app-api.js';
+import { helpHtmlResponse } from './help-page.js';
 
 function json(data, status = 200) {
   return new Response(JSON.stringify(data), {
@@ -84,6 +86,10 @@ export default {
           checks: { database: { ok: false, error: e.message || String(e) } },
         }, 503);
       }
+    }
+
+    if (path === '/help') {
+      return helpHtmlResponse();
     }
 
     if (path === '/api' || path.startsWith('/api/')) {
