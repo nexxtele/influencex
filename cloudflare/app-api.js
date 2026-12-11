@@ -609,6 +609,205 @@ export async function handleAppApi(request, env, path) {
     });
   }
 
+  // ---- Analytics + usage ledger (Analytics page) ----
+  if (method === 'GET' && path === '/api/analytics/agents') {
+    return withAuth(env, request, 'data.read', async ({ workspace }) => {
+      try {
+        const { results } = await env.DB.prepare(
+          `SELECT agent_id,
+                  COUNT(*) as total_runs,
+                  SUM(CASE WHEN status = 'complete' THEN 1 ELSE 0 END) as complete_runs,
+                  SUM(CASE WHEN status = 'error' THEN 1 ELSE 0 END) as error_runs,
+                  COALESCE(SUM(cost_usd_cents), 0) as total_cents,
+                  COALESCE(SUM(input_tokens), 0) as input_tokens,
+                  COALESCE(SUM(output_tokens), 0) as output_tokens,
+                  COALESCE(AVG(duration_ms), 0) as avg_duration_ms
+           FROM agent_runs
+           WHERE workspace_id = ?
+           GROUP BY agent_id
+           ORDER BY total_runs DESC`
+        ).bind(workspace.id).all();
+        const byAgent = (results || []).map((r) => {
+          const total = parseInt(r.total_runs, 10) || 0;
+          const complete = parseInt(r.complete_runs, 10) || 0;
+          return {
+            agent_id: r.agent_id,
+            total_runs: total,
+            complete_runs: complete,
+            error_runs: parseInt(r.error_runs, 10) || 0,
+            total_usd_cents: parseInt(r.total_cents, 10) || 0,
+            input_tokens: parseInt(r.input_tokens, 10) || 0,
+            output_tokens: parseInt(r.output_tokens, 10) || 0,
+            avg_duration_ms: Math.round(parseFloat(r.avg_duration_ms) || 0),
+            success_rate: total > 0 ? complete / total : 0,
+          };
+        });
+        return json({ byAgent });
+      } catch {
+        return json({ byAgent: [] });
+      }
+    });
+  }
+
+  if (method === 'GET' && path === '/api/analytics/platforms') {
+    return withAuth(env, request, 'data.read', async ({ workspace }) => {
+      try {
+        const { results } = await env.DB.prepare(
+          `SELECT platforms, status FROM scheduled_publishes WHERE workspace_id = ?`
+        ).bind(workspace.id).all();
+        const perPlatform = {};
+        for (const row of results || []) {
+          let list = [];
+          try { list = JSON.parse(row.platforms); } catch { list = []; }
+          if (!Array.isArray(list)) list = [];
+          for (const p of list) {
+            perPlatform[p] = perPlatform[p] || { complete: 0, error: 0, pending: 0, cancelled: 0, running: 0 };
+            perPlatform[p][row.status] = (perPlatform[p][row.status] || 0) + 1;
+          }
+        }
+        const byPlatform = Object.entries(perPlatform).map(([platform, counts]) => {
+          const total = Object.values(counts).reduce((a, b) => a + b, 0);
+          return {
+            platform,
+            ...counts,
+            total,
+            successRate: counts.complete / Math.max(1, total),
+          };
+        });
+        return json({ byPlatform });
+      } catch {
+        return json({ byPlatform: [] });
+      }
+    });
+  }
+
+  if (method === 'GET' && path === '/api/analytics/presets') {
+    return withAuth(env, request, 'data.read', async ({ workspace }) => {
+      try {
+        const { results } = await env.DB.prepare(
+          `SELECT id, name, type, agent_id, use_count, created_at
+           FROM prompt_presets WHERE workspace_id = ?
+           ORDER BY use_count DESC, created_at DESC`
+        ).bind(workspace.id).all();
+        return json({ presets: results || [] });
+      } catch {
+        return json({ presets: [] });
+      }
+    });
+  }
+
+  if (method === 'GET' && path === '/api/analytics/content') {
+    return withAuth(env, request, 'data.read', async ({ workspace }) => {
+      try {
+        const { results } = await env.DB.prepare(
+          `SELECT type, status, COUNT(*) as c
+           FROM content_pieces WHERE workspace_id = ?
+           GROUP BY type, status`
+        ).bind(workspace.id).all();
+        const byType = {};
+        for (const r of results || []) {
+          byType[r.type] = byType[r.type] || {};
+          byType[r.type][r.status] = parseInt(r.c, 10) || 0;
+        }
+        return json({ byType });
+      } catch {
+        return json({ byType: {} });
+      }
+    });
+  }
+
+  if (method === 'GET' && path === '/api/usage') {
+    return withAuth(env, request, 'data.read', async ({ workspace }) => {
+      const url = new URL(request.url);
+      let months = parseInt(url.searchParams.get('months') || '6', 10);
+      if (!Number.isFinite(months) || months < 1) months = 6;
+      if (months > 24) months = 24;
+      const agentId = url.searchParams.get('agent') || null;
+
+      const now = new Date();
+      const monthList = [];
+      for (let i = months - 1; i >= 0; i--) {
+        const d = new Date(Date.UTC(now.getUTCFullYear(), now.getUTCMonth() - i, 1));
+        monthList.push(`${d.getUTCFullYear()}-${String(d.getUTCMonth() + 1).padStart(2, '0')}`);
+      }
+      const cutoffDate = new Date(Date.UTC(now.getUTCFullYear(), now.getUTCMonth() - (months - 1), 1));
+      const cutoff = cutoffDate.toISOString().slice(0, 19).replace('T', ' ');
+
+      const emptyBucket = (extra = {}) => ({
+        runs: 0, input_tokens: 0, output_tokens: 0, usd_cents: 0, ...extra,
+      });
+
+      try {
+        let sql = `SELECT agent_id, started_at, cost_usd_cents, input_tokens, output_tokens
+                   FROM agent_runs WHERE workspace_id = ? AND started_at >= ?`;
+        const binds = [workspace.id, cutoff];
+        if (agentId) {
+          sql += ' AND agent_id = ?';
+          binds.push(agentId);
+        }
+        sql += ' ORDER BY started_at DESC LIMIT 5000';
+        const { results } = await env.DB.prepare(sql).bind(...binds).all();
+        const raw = results || [];
+
+        const cells = new Map();
+        const byMonthMap = new Map();
+        const byAgentMap = new Map();
+        const total = emptyBucket();
+        const asInt = (v) => {
+          const n = parseInt(v, 10);
+          return Number.isFinite(n) ? n : 0;
+        };
+        const add = (b, row) => {
+          b.runs += 1;
+          b.input_tokens += asInt(row.input_tokens);
+          b.output_tokens += asInt(row.output_tokens);
+          b.usd_cents += asInt(row.cost_usd_cents);
+        };
+
+        for (const row of raw) {
+          const m = String(row.started_at || '').match(/^(\d{4})-(\d{2})/);
+          if (!m) continue;
+          const month = `${m[1]}-${m[2]}`;
+          const agent = row.agent_id || 'unknown';
+          const cellKey = `${month}\0${agent}`;
+          if (!cells.has(cellKey)) cells.set(cellKey, emptyBucket({ month, agent_id: agent }));
+          add(cells.get(cellKey), row);
+          if (!byMonthMap.has(month)) byMonthMap.set(month, emptyBucket({ month }));
+          add(byMonthMap.get(month), row);
+          if (!byAgentMap.has(agent)) byAgentMap.set(agent, emptyBucket({ agent_id: agent }));
+          add(byAgentMap.get(agent), row);
+          add(total, row);
+        }
+
+        return json({
+          workspace_id: workspace.id,
+          window: { months, from: cutoff, agent_id: agentId },
+          truncated: raw.length >= 5000,
+          months: monthList,
+          rows: [...cells.values()].sort(
+            (a, b) => a.month.localeCompare(b.month) || b.usd_cents - a.usd_cents || a.agent_id.localeCompare(b.agent_id)
+          ),
+          byMonth: monthList.map((m) => byMonthMap.get(m) || emptyBucket({ month: m })),
+          byAgent: [...byAgentMap.values()].sort(
+            (a, b) => b.usd_cents - a.usd_cents || b.runs - a.runs || a.agent_id.localeCompare(b.agent_id)
+          ),
+          total,
+        });
+      } catch {
+        return json({
+          workspace_id: workspace.id,
+          window: { months, from: cutoff, agent_id: agentId },
+          truncated: false,
+          months: monthList,
+          rows: [],
+          byMonth: monthList.map((m) => emptyBucket({ month: m })),
+          byAgent: [],
+          total: emptyBucket(),
+        });
+      }
+    });
+  }
+
   // ---- Publish platforms (Connections page) ----
   if (method === 'GET' && path === '/api/publish/platforms') {
     return withAuth(env, request, 'data.read', async ({ workspace }) => {
