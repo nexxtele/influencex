@@ -158,3 +158,26 @@ CREATE TABLE IF NOT EXISTS inbox_messages (
   created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
 );
 CREATE INDEX IF NOT EXISTS idx_inbox_messages_workspace ON inbox_messages(workspace_id);
+
+-- Calendar / Connections scheduled publishes
+CREATE TABLE IF NOT EXISTS scheduled_publishes (
+  id TEXT PRIMARY KEY,
+  workspace_id TEXT NOT NULL,
+  content_piece_id TEXT,
+  platforms TEXT NOT NULL,
+  content_snapshot TEXT NOT NULL,
+  scheduled_at TIMESTAMP NOT NULL,
+  status TEXT DEFAULT 'pending',
+  result TEXT,
+  mode TEXT DEFAULT 'intent',
+  attempts INTEGER DEFAULT 0,
+  created_by TEXT,
+  created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+  last_attempt_at TIMESTAMP,
+  completed_at TIMESTAMP,
+  next_retry_at TIMESTAMP,
+  max_attempts INTEGER DEFAULT 3,
+  error_message TEXT
+);
+CREATE INDEX IF NOT EXISTS idx_sched_pub_workspace ON scheduled_publishes(workspace_id);
+CREATE INDEX IF NOT EXISTS idx_sched_pub_due ON scheduled_publishes(status, scheduled_at);

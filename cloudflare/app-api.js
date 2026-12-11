@@ -598,6 +598,116 @@ export async function handleAppApi(request, env, path) {
     });
   }
 
+  // ---- Scheduled publishes (Calendar page: GET /api/scheduled-publishes) ----
+  if (method === 'GET' && path === '/api/scheduled-publishes') {
+    return withAuth(env, request, 'content.read', async ({ workspace }) => {
+      const url = new URL(request.url);
+      const status = url.searchParams.get('status');
+      const limit = Math.min(parseInt(url.searchParams.get('limit') || '100', 10) || 100, 500);
+      try {
+        let sql = 'SELECT * FROM scheduled_publishes WHERE workspace_id = ?';
+        const binds = [workspace.id];
+        if (status) {
+          sql += ' AND status = ?';
+          binds.push(status);
+        }
+        sql += ' ORDER BY scheduled_at DESC LIMIT ?';
+        binds.push(limit);
+        const { results } = await env.DB.prepare(sql).bind(...binds).all();
+        const items = (results || []).map((r) => ({
+          ...r,
+          platforms: parseMaybeJson(r.platforms) || [],
+          content_snapshot: parseMaybeJson(r.content_snapshot) || {},
+          result: r.result ? parseMaybeJson(r.result) : null,
+        }));
+        return json({ items });
+      } catch (e) {
+        // Table missing → empty calendar so SPA loads
+        return json({ items: [], warning: String(e?.message || e) });
+      }
+    });
+  }
+
+  if (method === 'DELETE' && path.match(/^\/api\/scheduled-publishes\/[^/]+$/)) {
+    const id = decodeURIComponent(path.split('/').pop());
+    return withAuth(env, request, 'content.delete', async ({ workspace }) => {
+      try {
+        const result = await env.DB.prepare(
+          `UPDATE scheduled_publishes SET status='cancelled'
+           WHERE id = ? AND workspace_id = ? AND status = 'pending'`
+        ).bind(id, workspace.id).run();
+        if (!result.meta?.changes) {
+          return json({ error: 'Not found or not cancellable' }, 404);
+        }
+        return json({ success: true });
+      } catch (e) {
+        return json({ error: String(e?.message || e) }, 500);
+      }
+    });
+  }
+
+  if (method === 'POST' && path === '/api/scheduled-publishes') {
+    return withAuth(env, request, 'content.create', async ({ workspace, user }) => {
+      const body = await readJson(request);
+      const platforms = body.platforms;
+      if (!Array.isArray(platforms) || platforms.length === 0) {
+        return json({ error: 'platforms[] is required' }, 400);
+      }
+      if (!body.scheduled_at) return json({ error: 'scheduled_at is required (ISO)' }, 400);
+      const when = new Date(body.scheduled_at);
+      if (Number.isNaN(when.getTime())) return json({ error: 'Invalid scheduled_at' }, 400);
+
+      let snapshot = body.content || null;
+      if (!snapshot && body.content_piece_id) {
+        const piece = await env.DB.prepare(
+          `SELECT * FROM content_pieces WHERE id = ? AND workspace_id = ?`
+        ).bind(body.content_piece_id, workspace.id).first();
+        if (!piece) return json({ error: 'content_piece not found in this workspace' }, 404);
+        snapshot = {
+          title: piece.title,
+          body: piece.body,
+          type: piece.type,
+          metadata: parseMaybeJson(piece.metadata) || {},
+        };
+      }
+      if (!snapshot) return json({ error: 'Provide either content_piece_id or inline content' }, 400);
+
+      const id = newId('spub');
+      try {
+        await env.DB.prepare(
+          `INSERT INTO scheduled_publishes
+             (id, workspace_id, content_piece_id, platforms, content_snapshot, scheduled_at, mode, created_by)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?)`
+        ).bind(
+          id,
+          workspace.id,
+          body.content_piece_id || null,
+          JSON.stringify(platforms),
+          JSON.stringify(snapshot),
+          when.toISOString(),
+          body.mode || 'intent',
+          user.id || null
+        ).run();
+        return json({ id, scheduled_at: when.toISOString() }, 201);
+      } catch (e) {
+        return json({
+          error: 'Scheduled publish write failed (table/runtime)',
+          detail: String(e?.message || e),
+          code: 'WORKERS_UNSUPPORTED',
+        }, 501);
+      }
+    });
+  }
+
+  if (method === 'POST' && path === '/api/scheduled-publishes/tick') {
+    return withAuth(env, request, 'content.read', async () => {
+      return json({
+        error: 'Publish tick needs Node schedulers / Queues',
+        code: 'WORKERS_UNSUPPORTED',
+      }, 501);
+    });
+  }
+
   // ---- Content / brand voices / inbox empty-safe stubs ----
   if (method === 'GET' && path === '/api/content-pieces') {
     return withAuth(env, request, 'data.read', async ({ workspace }) => {

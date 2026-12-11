@@ -10,6 +10,7 @@ export const ROLE_PERMISSIONS = {
     'kol.create', 'kol.read', 'kol.update', 'kol.delete',
     'contact.create', 'contact.read', 'contact.update', 'contact.delete', 'contact.send',
     'data.read', 'data.write', 'data.export',
+    'content.create', 'content.read', 'content.update', 'content.delete',
     'workspace.manage', 'member.invite', 'member.remove', 'settings.manage',
     'agent.run', 'agent.manage',
   ],
@@ -18,10 +19,11 @@ export const ROLE_PERMISSIONS = {
     'kol.create', 'kol.read', 'kol.update',
     'contact.create', 'contact.read', 'contact.update', 'contact.send',
     'data.read', 'data.write', 'data.export',
+    'content.create', 'content.read', 'content.update',
     'agent.run',
   ],
   viewer: [
-    'campaign.read', 'kol.read', 'contact.read', 'data.read',
+    'campaign.read', 'kol.read', 'contact.read', 'data.read', 'content.read',
   ],
 };
 
