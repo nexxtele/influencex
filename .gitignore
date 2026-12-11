@@ -51,6 +51,8 @@ service-account*.json
 
 # Cloud
 .gcloudignore
+.wrangler/
+.dev.vars
 
 # Temporary
 tmp/

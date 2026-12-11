@@ -39,7 +39,7 @@ const express = require('express');
 const cors = require('cors');
 const compression = require('compression');
 const path = require('path');
-const { query, queryOne, exec, transaction, initializeDatabase, usePostgres, getQueryStats, scoped } = require('./database');
+const { query, queryOne, exec, transaction, initializeDatabase, usePostgres, useD1, getDriverKind, getQueryStats, scoped } = require('./database');
 const { v4: uuidv4 } = require('uuid');
 const { authMiddleware, registerUser, loginUser, destroySession, getSession } = require('./auth');
 const authGoogle = require('./auth-google');
@@ -225,7 +225,7 @@ app.use(BASE_PATH, express.static(path.join(__dirname, '..', 'client', 'dist'), 
 }));
 
 // Register health endpoints early (outside auth, rate limit, and BASE_PATH conventions)
-registerHealthRoutes(app, BASE_PATH, { query, usePostgres, youtubeQuota });
+registerHealthRoutes(app, BASE_PATH, { query, usePostgres, useD1, getDriverKind, youtubeQuota });
 
 // OpenAPI spec and Swagger UI
 app.get(`${BASE_PATH}/api/openapi.json`, (req, res) => {
@@ -6656,7 +6656,7 @@ async function initializeDefaultData() {
     }
     await initializeDefaultData();
     app.listen(PORT, () => {
-      console.log(`InfluenceX server running on port ${PORT} (${usePostgres ? 'PostgreSQL' : 'SQLite'})`);
+      console.log(`InfluenceX server running on port ${PORT} (${getDriverKind()})`);
       console.log(`Access at: http://localhost:${PORT}${BASE_PATH}/`);
       // Register background handlers on the shared job queue.
       emailJobs.register({ jobQueue, query, queryOne, exec, mailAgent });

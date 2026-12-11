@@ -11,7 +11,10 @@ const os = require('os');
 const startTime = Date.now();
 
 function registerHealthRoutes(app, basePath, deps) {
-  const { query, usePostgres, youtubeQuota } = deps;
+  const { query, usePostgres, useD1, getDriverKind, youtubeQuota } = deps;
+  const driverKind = (typeof getDriverKind === 'function')
+    ? getDriverKind()
+    : (usePostgres ? 'postgres' : (useD1 ? 'd1' : 'sqlite'));
 
   // Liveness — always returns 200 if the process is responsive.
   // Note: Cloud Run's Google front-end intercepts /healthz in some configs,
@@ -35,7 +38,7 @@ function registerHealthRoutes(app, basePath, deps) {
     // DB
     try {
       await query('SELECT 1 as ok');
-      checks.database = { ok: true, kind: usePostgres ? 'postgres' : 'sqlite' };
+      checks.database = { ok: true, kind: driverKind };
     } catch (e) {
       allOk = false;
       checks.database = { ok: false, error: e.message };

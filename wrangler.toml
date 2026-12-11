@@ -1,0 +1,54 @@
+# InfluenceX — Cloudflare Workers + D1 readiness config.
+#
+# This does NOT replace Cloud Run / Postgres production today. It provisions
+# the Worker + D1 binding so the repo can run a smoke Worker against D1 and
+# so the shared DB layer (server/database.js) can speak D1 when
+# DATABASE_DRIVER=d1.
+#
+# Live smoke (account 809c859ae3b94319d310fa07ee630432):
+#   Worker:  https://influencer.sweet-rain-dc64.workers.dev
+#   D1:      influencer / 46885502-c6ee-4391-b9c0-bba4b9220e57
+#
+# Local:
+#   npx wrangler d1 migrations apply influencer --local
+#   npx wrangler dev
+#
+# Full Express on Workers is NOT claimed — see cloudflare/README.md.
+
+name = "influencer"
+main = "cloudflare/worker.js"
+compatibility_date = "2025-11-01"
+compatibility_flags = ["nodejs_compat"]
+
+# Account / route placeholders — custom routes optional; workers.dev is live.
+workers_dev = true
+# routes = [{ pattern = "influencexes.com/cf/*", zone_name = "influencexes.com" }]
+
+[vars]
+DATABASE_DRIVER = "d1"
+# Non-secret defaults only. Bind secrets with:
+#   npx wrangler secret put MAILBOX_ENCRYPTION_KEY
+#   npx wrangler secret put RESEND_API_KEY
+#   npx wrangler secret put ANTHROPIC_API_KEY
+# etc. Never commit real values here.
+
+# Replace Node-native DB drivers during the Worker bundle. The D1 path never
+# calls them; without aliases wrangler/esbuild would still try to pack .node
+# binaries and fail the build.
+[alias]
+"better-sqlite3" = "./cloudflare/shims/empty-native.js"
+"pg" = "./cloudflare/shims/empty-native.js"
+
+[[d1_databases]]
+binding = "DB"
+database_name = "influencer"
+database_id = "46885502-c6ee-4391-b9c0-bba4b9220e57"
+migrations_dir = "migrations/d1"
+
+# Vite SPA (HashRouter). Build with: cd client && npm ci && npx vite build
+[assets]
+directory = "./client/dist"
+binding = "ASSETS"
+# Let the Worker handle /api + health before assets; SPA shell for the rest.
+not_found_handling = "single-page-application"
+run_worker_first = true
