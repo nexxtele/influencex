@@ -495,12 +495,182 @@ export async function handleAppApi(request, env, path) {
     return withAuth(env, request, 'data.read', async ({ workspace }) => {
       try {
         const { results } = await env.DB.prepare(
-          `SELECT * FROM conductor_plans WHERE workspace_id = ? ORDER BY created_at DESC LIMIT 50`
+          `SELECT id, goal, status, created_at, approved_at, completed_at
+           FROM conductor_plans WHERE workspace_id = ?
+           ORDER BY created_at DESC LIMIT 50`
         ).bind(workspace.id).all();
-        return json(results || []);
+        return json({ plans: results || [] });
       } catch {
-        return json([]);
+        return json({ plans: [] });
       }
+    });
+  }
+
+  // Deterministic stub plan when LLM keys are unavailable on Workers.
+  function stubConductorPlan(goal) {
+    const g = String(goal || '').trim() || 'Untitled goal';
+    return {
+      steps: [
+        {
+          id: 's1',
+          agent: 'research',
+          stage: 'research',
+          input: { topic: g, notes: 'Workers stub — expand research once LLM is configured' },
+          dependsOn: [],
+          humanApproval: false,
+          notes: 'Gather market / audience context',
+        },
+        {
+          id: 's2',
+          agent: 'strategy',
+          stage: 'strategy',
+          input: { goal: g },
+          dependsOn: ['s1'],
+          humanApproval: false,
+          notes: 'Lock positioning from research',
+        },
+        {
+          id: 's3',
+          agent: 'content-text',
+          stage: 'draft',
+          input: { brief: g },
+          dependsOn: ['s2'],
+          humanApproval: false,
+          notes: 'Draft primary copy',
+        },
+        {
+          id: 's4',
+          agent: 'kol-outreach',
+          stage: 'review',
+          input: { campaign_goal: g },
+          dependsOn: ['s3'],
+          humanApproval: true,
+          notes: 'Prepare outreach drafts (approval required before send)',
+        },
+      ],
+      stages: ['research', 'strategy', 'draft', 'review'],
+      rationale: `Stub plan for "${g.slice(0, 120)}" generated on Cloudflare Workers without an LLM. Review steps, then run on Node/Containers when agents are available.`,
+      humanApprovalGates: ['before kol-outreach send'],
+      estimatedCostUsdCents: 0,
+      estimatedDurationMinutes: 5,
+      stub: true,
+      runtime: 'workers',
+    };
+  }
+
+  function estimateStubPlan(plan) {
+    const steps = plan?.steps?.length || 0;
+    return { totalUsdCents: plan?.estimatedCostUsdCents || 0, totalQuotaUnits: steps };
+  }
+
+  async function persistConductorPlan(env, { workspace, user, goal, status = 'pending_approval' }) {
+    const plan = stubConductorPlan(goal);
+    const planId = crypto.randomUUID();
+    await env.DB.prepare(
+      `INSERT INTO conductor_plans (id, workspace_id, goal, plan, status, created_by)
+       VALUES (?, ?, ?, ?, ?, ?)`
+    ).bind(planId, workspace.id, goal, JSON.stringify(plan), status, user.id).run();
+    // Best-effort usage bookkeeping (mirrors Express conductor path)
+    try {
+      await env.DB.prepare(
+        `INSERT INTO agent_runs (id, workspace_id, agent_id, user_id, input, status, cost_usd_cents, input_tokens, output_tokens, completed_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, CURRENT_TIMESTAMP)`
+      ).bind(
+        crypto.randomUUID(),
+        workspace.id,
+        'conductor',
+        user.id,
+        JSON.stringify({ goal, stub: true }),
+        'complete',
+        0,
+        0,
+        0
+      ).run();
+    } catch { /* ignore */ }
+    return { planId, plan, estimate: estimateStubPlan(plan), cost: { usdCents: 0, inputTokens: 0, outputTokens: 0, stub: true } };
+  }
+
+  // Build Plan (SSE start) — persist stub immediately so poll fallback succeeds.
+  if (method === 'POST' && path === '/api/conductor/plan/start') {
+    return withAuth(env, request, 'agent.run', async ({ workspace, user }) => {
+      const body = await readJson(request);
+      const goal = String(body.goal || '').trim();
+      if (!goal) return json({ error: 'goal is required' }, 400);
+      try {
+        const saved = await persistConductorPlan(env, { workspace, user, goal, status: 'pending_approval' });
+        return json({ planId: saved.planId, status: 'building', stub: true });
+      } catch (e) {
+        return json({ error: String(e?.message || e) }, 500);
+      }
+    });
+  }
+
+  // Build Plan (blocking fallback)
+  if (method === 'POST' && path === '/api/conductor/plan') {
+    return withAuth(env, request, 'agent.run', async ({ workspace, user }) => {
+      const body = await readJson(request);
+      const goal = String(body.goal || '').trim();
+      if (!goal) return json({ error: 'goal is required' }, 400);
+      try {
+        const saved = await persistConductorPlan(env, { workspace, user, goal });
+        return json({
+          planId: saved.planId,
+          plan: saved.plan,
+          cost: saved.cost,
+          estimate: saved.estimate,
+        });
+      } catch (e) {
+        return json({ error: String(e?.message || e) }, 500);
+      }
+    });
+  }
+
+  const conductorPlanMatch = path.match(/^\/api\/conductor\/plans\/([^/]+)$/);
+  if (conductorPlanMatch && method === 'GET') {
+    const planId = decodeURIComponent(conductorPlanMatch[1]);
+    return withAuth(env, request, 'data.read', async ({ workspace }) => {
+      const row = await env.DB.prepare(
+        `SELECT * FROM conductor_plans WHERE id = ? AND workspace_id = ?`
+      ).bind(planId, workspace.id).first();
+      if (!row) return json({ error: 'Plan not found' }, 404);
+      const planObj = parseMaybeJson(row.plan) || { steps: [] };
+      return json({
+        ...row,
+        plan: planObj,
+        estimate: estimateStubPlan(planObj),
+      });
+    });
+  }
+
+  if (method === 'POST' && path.match(/^\/api\/conductor\/plans\/[^/]+\/run$/)) {
+    return withAuth(env, request, 'agent.run', async ({ workspace }) => {
+      const planId = decodeURIComponent(path.split('/')[4]);
+      const row = await env.DB.prepare(
+        `SELECT id, status FROM conductor_plans WHERE id = ? AND workspace_id = ?`
+      ).bind(planId, workspace.id).first();
+      if (!row) return json({ error: 'Plan not found' }, 404);
+      // Mark approved but do not execute agents on Workers.
+      await env.DB.prepare(
+        `UPDATE conductor_plans SET status='approved', approved_at=CURRENT_TIMESTAMP WHERE id=? AND workspace_id=?`
+      ).bind(planId, workspace.id).run();
+      return json({
+        success: true,
+        planId,
+        status: 'approved',
+        note: 'Plan approved on Workers; agent step execution requires Node/Containers',
+        stub: true,
+      });
+    });
+  }
+
+  // SSE not supported as a durable stream on this cut — return 204-ish empty
+  // so EventSource errors and client falls back to polling.
+  if (method === 'GET' && path.match(/^\/api\/conductor\/plans\/[^/]+\/stream$/)) {
+    return withAuth(env, request, 'data.read', async () => {
+      return new Response('', {
+        status: 204,
+        headers: { 'cache-control': 'no-store' },
+      });
     });
   }
 
