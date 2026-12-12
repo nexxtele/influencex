@@ -12,8 +12,10 @@ are the **incremental** cutover surface for Cloudflare Workers / Pages + D1.
 | Workspace isolation (`scoped`, multitenancy) | Unchanged — same SQL contract |
 | `migrations/d1/0001_baseline.sql` | Wrangler-managed baseline (SQLite dialect) |
 | `node server/scripts/d1-migrate.js` | Applies `server/migrations.js` through the D1 adapter (local file) |
-| `cloudflare/worker.js` + `auth-api.js` | SPA via `ASSETS`; D1 `/healthz`+`/readyz`; minimal `/api/auth/*` login |
+| `cloudflare/worker.js` + `auth-api.js` + `app-api.js` | SPA via `ASSETS`; D1 health; auth + post-login read/write APIs (campaigns, pipeline, discovery lists, outreach, agents catalog, search, …) |
+| `migrations/d1/0002_workspace_and_v2.sql` | `workspace_id` + SPA v2 tables (apply remote via wrangler or API) |
 | Cloud Run / Postgres / local better-sqlite3 | Untouched default paths |
+| Compatibility matrix | `/cursor/stores/self/internal/workers-d1-compatibility.md` (agent store) |
 
 ## Provision D1
 
@@ -43,6 +45,18 @@ npx wrangler dev
 # Live: https://influencer.sweet-rain-dc64.workers.dev/readyz
 ```
 
+## Help page
+
+Searchable step-by-step HTML (from `docs/USER_GUIDE.md` + `docs/USER_MANUAL.md` + demo notes):
+
+https://influencer.sweet-rain-dc64.workers.dev/help
+
+Served by the Worker at `GET /help` (not HashRouter SPA). Client-side search; `?q=` and `#section` work.
+
+## What's new (changelog)
+
+Public `GET /api/changelog` → `{ entries: [...] }` baked from `docs/CHANGELOG.md` (same shape as Express `server/changelog.js`). Powers `#/changelog` and the sidebar "New" badge. No auth.
+
 ## Demo login (Workers D1 smoke)
 
 Seeded into D1 `influencer` for SPA `#/login` testing:
@@ -53,7 +67,9 @@ Seeded into D1 `influencer` for SPA `#/login` testing:
 | Password | `demo1234` |
 | Role | `admin` + workspace `Demo Admin's workspace` |
 
-Auth endpoints on the Worker: `POST /api/auth/login`, `GET /api/auth/me`, `POST /api/auth/logout`, `GET /api/auth/workspaces`, `GET /api/auth/google/status` (`configured: false`). Other `/api/*` routes still return 501.
+Auth: `POST /api/auth/login`, `GET /api/auth/me`, `POST /api/auth/logout`, `GET /api/auth/workspaces`, `GET /api/auth/permissions|roles`, Google status stub.
+
+Also on Workers (workspace-scoped): campaigns list/create/edit + soft archive (`POST …/archive`) + hard DELETE (blocked while contacts/pipeline jobs remain; `start_date`/`end_date` + brief), **conductor plans CRUD** (list/create/edit/soft-archive + hard DELETE; Build Plan persists a Workers stub — full LLM + agent step execution still Node/Containers), pipeline/discovery/outreach reads, search, agents catalog/cost, contacts/kols/kol-database lists, mailboxes empty stub, email-templates list, marketplace list/filter/contribute (public fields only), community inbox list/PATCH, **platform-admin Apify runs CRUD** (`GET/POST/PUT/DELETE /api/admin/apify-runs` + archive + reap; D1-backed, no live Apify start). Scrapers, email send, agent run, inbox Apify sync → `501 WORKERS_UNSUPPORTED`.
 
 Bind secrets (never commit them):
 

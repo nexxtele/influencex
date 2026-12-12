@@ -1,13 +1,19 @@
 /**
- * Cloudflare Worker — D1 auth smoke + Vite SPA static assets.
+ * Cloudflare Worker — D1-backed auth + post-login SPA APIs + Vite assets.
  *
  * - `/healthz`, `/readyz` → JSON health against D1 (`env.DB`)
- * - `/api/auth/login|logout|me|workspaces` (+ google/status) → minimal auth API
- * - other `/api/*` → 501 api_not_on_workers
+ * - `/api/auth/*` → login/logout/me/workspaces (auth-api.js)
+ * - `/api/changelog` → public What's new (baked from docs/CHANGELOG.md)
+ * - Critical post-login APIs → campaigns/pipeline/discovery/outreach/agents/… (app-api.js)
+ * - other `/api/*` → 501 with honest code
+ * - `/help` → searchable static HTML help (help-page.js; not SPA)
  * - everything else → `env.ASSETS` (client/dist), SPA fallback to `/index.html`
  */
 
 import { handleAuthApi } from './auth-api.js';
+import { handleAppApi } from './app-api.js';
+import { helpHtmlResponse } from './help-page.js';
+import { handleChangelogApi } from './changelog-api.js';
 
 function json(data, status = 200) {
   return new Response(JSON.stringify(data), {
@@ -84,21 +90,33 @@ export default {
       }
     }
 
+    if (path === '/help') {
+      return helpHtmlResponse();
+    }
+
     if (path === '/api' || path.startsWith('/api/')) {
-      const authRes = await handleAuthApi(request, env);
-      if (authRes) return authRes;
-      return json({
-        error: 'api_not_on_workers',
-        message: 'This API route is not available on the Cloudflare Worker yet. Auth login/me/logout/workspaces work; other Express routes still run on Cloud Run.',
-        path: url.pathname,
-        available: [
-          '/api/auth/login',
-          '/api/auth/logout',
-          '/api/auth/me',
-          '/api/auth/workspaces',
-          '/api/auth/google/status',
-        ],
-      }, 501);
+      try {
+        const changelogRes = handleChangelogApi(request, path);
+        if (changelogRes) return changelogRes;
+
+        const authRes = await handleAuthApi(request, env);
+        if (authRes) return authRes;
+
+        const appRes = await handleAppApi(request, env, path);
+        if (appRes) return appRes;
+
+        return json({
+          error: 'api_not_on_workers',
+          code: 'WORKERS_UNSUPPORTED',
+          message: 'This Express route is not adapted for Cloudflare Workers yet. Auth + campaigns/pipeline/discovery/outreach reads work; scrapers, email send, agents run, and schedulers need Node/Containers.',
+          path: url.pathname,
+        }, 501);
+      } catch (e) {
+        return json({
+          error: e?.message || String(e),
+          code: 'WORKER_INTERNAL',
+        }, 500);
+      }
     }
 
     return serveAssets(request, env);

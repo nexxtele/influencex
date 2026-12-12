@@ -1,4 +1,4 @@
-import React, { useState, useEffect } from 'react';
+import React, { useState, useEffect, useMemo } from 'react';
 import { useNavigate } from 'react-router-dom';
 import { api } from '../api/client';
 import { useToast } from '../components/Toast';
@@ -7,38 +7,93 @@ import Modal from '../components/Modal';
 import FormField from '../components/FormField';
 import ErrorCard from '../components/ErrorCard';
 
-// Swatches come from the `.platform-dot.<id>` rules in index.css — no colour
-// literals here (design.md §0).
-const PLATFORM_OPTIONS = [
-  { id: 'tiktok', label: 'TikTok' },
-  { id: 'youtube', label: 'YouTube' },
-  { id: 'instagram', label: 'Instagram' },
-  { id: 'twitch', label: 'Twitch' },
-  { id: 'x', label: 'X (Twitter)' },
-];
+function emptyForm() {
+  return {
+    name: '',
+    description: '',
+    start_date: '',
+    end_date: '',
+    budget: 0,
+  };
+}
+
+function formFromCampaign(c) {
+  return {
+    name: c.name || '',
+    description: c.description || c.brief || '',
+    start_date: (c.start_date || '').slice(0, 10),
+    end_date: (c.end_date || '').slice(0, 10),
+    budget: c.budget || 0,
+  };
+}
+
+function formatDateRange(c, t) {
+  const start = c.start_date ? String(c.start_date).slice(0, 10) : '';
+  const end = c.end_date ? String(c.end_date).slice(0, 10) : '';
+  if (!start && !end) return null;
+  if (start && end) return t('campaigns.date_range', { start, end });
+  if (start) return t('campaigns.date_from', { start });
+  return t('campaigns.date_until', { end });
+}
 
 export default function CampaignList() {
   const { t } = useI18n();
   const [campaigns, setCampaigns] = useState([]);
   const [showCreate, setShowCreate] = useState(false);
+  const [editing, setEditing] = useState(null);
+  const [tab, setTab] = useState('active');
   const [loading, setLoading] = useState(true);
   const [loadError, setLoadError] = useState(null);
+  const [archivingId, setArchivingId] = useState(null);
+  const [deletingId, setDeletingId] = useState(null);
   const navigate = useNavigate();
+  const toast = useToast();
 
   const loadCampaigns = async () => {
     try {
       const data = await api.getCampaigns();
-      setCampaigns(data);
+      setCampaigns(Array.isArray(data) ? data : []);
       setLoadError(null);
     } catch (e) {
-      // Previously swallowed into console.error, so a failed fetch looked
-      // exactly like "no campaigns yet".
       setLoadError(e);
     }
     setLoading(false);
   };
 
   useEffect(() => { loadCampaigns(); }, []);
+
+  const visible = useMemo(() => {
+    if (tab === 'archived') return campaigns.filter((c) => c.status === 'archived');
+    return campaigns.filter((c) => c.status !== 'archived');
+  }, [campaigns, tab]);
+
+  const handleArchive = async (e, campaign) => {
+    e.stopPropagation();
+    if (!window.confirm(t('campaigns.confirm_archive', { name: campaign.name }))) return;
+    setArchivingId(campaign.id);
+    try {
+      await api.archiveCampaign(campaign.id);
+      toast.success(t('campaigns.archived'));
+      await loadCampaigns();
+    } catch (err) {
+      toast.error(err.message || t('campaigns.archive_failed'));
+    }
+    setArchivingId(null);
+  };
+
+  const handleDelete = async (e, campaign) => {
+    e.stopPropagation();
+    if (!window.confirm(t('campaigns.confirm_delete', { name: campaign.name }))) return;
+    setDeletingId(campaign.id);
+    try {
+      await api.deleteCampaign(campaign.id);
+      toast.success(t('campaigns.deleted'));
+      await loadCampaigns();
+    } catch (err) {
+      toast.error(err.message || t('campaigns.delete_failed'));
+    }
+    setDeletingId(null);
+  };
 
   return (
     <div className="page-container fade-in">
@@ -53,154 +108,235 @@ export default function CampaignList() {
         </button>
       </div>
 
+      <div style={{ display: 'flex', gap: '8px', marginBottom: '16px' }}>
+        <button
+          type="button"
+          className={`btn btn-sm ${tab === 'active' ? 'btn-primary' : 'btn-secondary'}`}
+          onClick={() => setTab('active')}
+        >
+          {t('campaigns.tab_active')}
+        </button>
+        <button
+          type="button"
+          className={`btn btn-sm ${tab === 'archived' ? 'btn-primary' : 'btn-secondary'}`}
+          onClick={() => setTab('archived')}
+        >
+          {t('campaigns.tab_archived')}
+        </button>
+      </div>
+
       {loading ? (
         <div className="empty-state"><p>{t('campaigns.loading')}</p></div>
       ) : loadError && campaigns.length === 0 ? (
         <ErrorCard error={loadError} onRetry={loadCampaigns} />
-      ) : campaigns.length === 0 ? (
+      ) : visible.length === 0 ? (
         <div className="empty-state">
           <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.5"><path d="M12 2L2 7l10 5 10-5-10-5zM2 17l10 5 10-5M2 12l10 5 10-5"/></svg>
-          <h4>{t('campaigns.no_campaigns')}</h4>
-          <p>{t('campaigns.no_campaigns_hint')}</p>
-          <button className="btn btn-primary" onClick={() => setShowCreate(true)}>{t('campaigns.create_campaign')}</button>
+          <h4>{tab === 'archived' ? t('campaigns.no_archived') : t('campaigns.no_campaigns')}</h4>
+          <p>{tab === 'archived' ? t('campaigns.no_archived_hint') : t('campaigns.no_campaigns_hint')}</p>
+          {tab !== 'archived' && (
+            <button className="btn btn-primary" onClick={() => setShowCreate(true)}>{t('campaigns.create_campaign')}</button>
+          )}
         </div>
       ) : (
         <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fill, minmax(360px, 1fr))', gap: '16px' }}>
-          {campaigns.map(c => (
-            <div
-              key={c.id}
-              className="card"
-              style={{ cursor: 'pointer' }}
-              role="button"
-              tabIndex={0}
-              aria-label={t('campaigns.open_campaign', { name: c.name })}
-              onClick={() => navigate(`/campaigns/${c.id}`)}
-              onKeyDown={e => {
-                if (e.key === 'Enter' || e.key === ' ') {
-                  e.preventDefault();
-                  navigate(`/campaigns/${c.id}`);
-                }
-              }}
-            >
-              <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'flex-start', marginBottom: '12px' }}>
-                <div>
-                  <h3 style={{ fontSize: '18px', fontWeight: '600', marginBottom: '4px' }}>{c.name}</h3>
-                  <p style={{ fontSize: '13px', color: 'var(--text-secondary)', lineHeight: '1.4' }}>{c.description || t('campaigns.no_description')}</p>
-                </div>
-                <span className={`badge ${c.status === 'active' ? 'badge-green' : 'badge-gray'}`}>
-                  {t(`campaigns.status_${c.status}`)}
-                </span>
-              </div>
-              <div style={{ display: 'flex', gap: '8px', marginBottom: '14px', flexWrap: 'wrap' }}>
-                {(c.platforms || []).map(p => (
-                  <span key={p} className="platform-icon">
-                    <span className={`platform-dot ${p}`} />
-                    {p}
+          {visible.map(c => {
+            const range = formatDateRange(c, t);
+            return (
+              <div
+                key={c.id}
+                className="card"
+                style={{ cursor: c.status === 'archived' ? 'default' : 'pointer', opacity: c.status === 'archived' ? 0.85 : 1 }}
+                role="button"
+                tabIndex={0}
+                aria-label={t('campaigns.open_campaign', { name: c.name })}
+                onClick={() => {
+                  if (c.status !== 'archived') navigate(`/campaigns/${c.id}`);
+                }}
+                onKeyDown={e => {
+                  if (c.status === 'archived') return;
+                  if (e.key === 'Enter' || e.key === ' ') {
+                    e.preventDefault();
+                    navigate(`/campaigns/${c.id}`);
+                  }
+                }}
+              >
+                <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'flex-start', marginBottom: '12px' }}>
+                  <div>
+                    <h3 style={{ fontSize: '18px', fontWeight: '600', marginBottom: '4px' }}>{c.name}</h3>
+                    <p style={{ fontSize: '13px', color: 'var(--text-secondary)', lineHeight: '1.4' }}>
+                      {c.description || c.brief || t('campaigns.no_description')}
+                    </p>
+                    {range && (
+                      <p style={{ fontSize: '12px', color: 'var(--text-tertiary)', marginTop: '6px' }}>{range}</p>
+                    )}
+                  </div>
+                  <span className={`badge ${c.status === 'active' ? 'badge-green' : 'badge-gray'}`}>
+                    {t(`campaigns.status_${c.status || 'active'}`)}
                   </span>
-                ))}
+                </div>
+                <div style={{ display: 'flex', gap: '16px', fontSize: '13px', color: 'var(--text-secondary)', flexWrap: 'wrap', marginBottom: '12px' }}>
+                  <span>{t('campaigns.kols_total', { count: c.kol_total || 0 })}</span>
+                  <span>{t('campaigns.kols_approved', { count: c.kol_approved || 0 })}</span>
+                  {c.budget > 0 && <span>{t('campaigns.budget_label', { amount: Number(c.budget).toLocaleString() })}</span>}
+                </div>
+                <div style={{ display: 'flex', gap: '8px', justifyContent: 'flex-end' }} onClick={e => e.stopPropagation()}>
+                  {c.status !== 'archived' && (
+                    <>
+                      <button
+                        type="button"
+                        className="btn btn-secondary btn-sm"
+                        onClick={(e) => { e.stopPropagation(); setEditing(c); }}
+                      >
+                        {t('campaigns.edit')}
+                      </button>
+                      <button
+                        type="button"
+                        className="btn btn-secondary btn-sm"
+                        disabled={archivingId === c.id || deletingId === c.id}
+                        onClick={(e) => handleArchive(e, c)}
+                      >
+                        {archivingId === c.id ? t('campaigns.archiving') : t('campaigns.archive')}
+                      </button>
+                    </>
+                  )}
+                  <button
+                    type="button"
+                    className="btn btn-secondary btn-sm"
+                    disabled={deletingId === c.id || archivingId === c.id}
+                    onClick={(e) => handleDelete(e, c)}
+                  >
+                    {deletingId === c.id ? t('campaigns.deleting') : t('campaigns.delete')}
+                  </button>
+                </div>
               </div>
-              <div style={{ display: 'flex', gap: '16px', fontSize: '13px', color: 'var(--text-secondary)', flexWrap: 'wrap' }}>
-                <span>📊 {t('campaigns.kols_total', { count: c.kol_total || 0 })}</span>
-                <span>✅ {t('campaigns.kols_approved', { count: c.kol_approved || 0 })}</span>
-                <span>🎯 {t('campaigns.daily_target_hint', { count: c.daily_target })}</span>
-                {c.budget > 0 && <span>💰 ${Number(c.budget).toLocaleString()}</span>}
-              </div>
-            </div>
-          ))}
+            );
+          })}
         </div>
       )}
 
       {showCreate && (
-        <CreateCampaignModal onClose={() => setShowCreate(false)} onCreated={() => { setShowCreate(false); loadCampaigns(); }} />
+        <CampaignFormModal
+          mode="create"
+          initial={emptyForm()}
+          onClose={() => setShowCreate(false)}
+          onSaved={() => { setShowCreate(false); loadCampaigns(); }}
+        />
+      )}
+      {editing && (
+        <CampaignFormModal
+          mode="edit"
+          campaignId={editing.id}
+          initial={formFromCampaign(editing)}
+          onClose={() => setEditing(null)}
+          onSaved={() => { setEditing(null); loadCampaigns(); }}
+        />
       )}
     </div>
   );
 }
 
-function CreateCampaignModal({ onClose, onCreated }) {
+function CampaignFormModal({ mode, campaignId, initial, onClose, onSaved }) {
   const { t } = useI18n();
-  const [form, setForm] = useState({
-    name: '', description: '', platforms: [], daily_target: 10, budget: 0,
-    filter_criteria: { min_followers: 10000, min_engagement: 1, categories: '' }
-  });
+  const [form, setForm] = useState(initial);
   const [saving, setSaving] = useState(false);
   const toast = useToast();
-
-  const togglePlatform = (id) => {
-    setForm(f => ({
-      ...f,
-      platforms: f.platforms.includes(id) ? f.platforms.filter(p => p !== id) : [...f.platforms, id]
-    }));
-  };
 
   const handleSubmit = async (e) => {
     e.preventDefault();
     if (!form.name.trim()) return;
     setSaving(true);
+    const payload = {
+      name: form.name.trim(),
+      description: form.description,
+      brief: form.description,
+      // Edit: empty string clears dates on Workers; create: omit empty as null.
+      start_date: form.start_date || (mode === 'edit' ? '' : null),
+      end_date: form.end_date || (mode === 'edit' ? '' : null),
+      budget: Number(form.budget) || 0,
+    };
     try {
-      await api.createCampaign(form);
-      onCreated();
-    } catch (e) { toast.error(e.message); }
+      if (mode === 'edit') {
+        await api.updateCampaign(campaignId, payload);
+        toast.success(t('campaigns.updated'));
+      } else {
+        await api.createCampaign(payload);
+        toast.success(t('campaigns.created'));
+      }
+      onSaved();
+    } catch (err) {
+      toast.error(err.message);
+    }
     setSaving(false);
   };
 
+  const titleId = mode === 'edit' ? 'campaign-edit-modal-title' : 'campaign-create-modal-title';
+
   return (
-    <Modal onClose={onClose} labelledBy="campaign-create-modal-title">
-        <div className="modal-header">
-          <h3 id="campaign-create-modal-title">{t('campaigns.create_modal_title')}</h3>
-          <button className="btn-icon" onClick={onClose} aria-label={t('common.close')} title={t('common.close')}>✕</button>
+    <Modal onClose={onClose} labelledBy={titleId}>
+      <div className="modal-header">
+        <h3 id={titleId}>
+          {mode === 'edit' ? t('campaigns.edit_modal_title') : t('campaigns.create_modal_title')}
+        </h3>
+        <button className="btn-icon" onClick={onClose} aria-label={t('common.close')} title={t('common.close')}>✕</button>
+      </div>
+      <form onSubmit={handleSubmit}>
+        <div className="modal-body">
+          <FormField label={t('campaigns.form_name')} required>
+            <input
+              className="form-input"
+              placeholder={t('campaigns.form_name_placeholder')}
+              value={form.name}
+              onChange={e => setForm(f => ({ ...f, name: e.target.value }))}
+            />
+          </FormField>
+          <FormField label={t('campaigns.form_brief')}>
+            <textarea
+              className="form-textarea"
+              placeholder={t('campaigns.form_brief_placeholder')}
+              value={form.description}
+              onChange={e => setForm(f => ({ ...f, description: e.target.value }))}
+              style={{ minHeight: '80px' }}
+            />
+          </FormField>
+          <div className="form-row">
+            <FormField label={t('campaigns.form_start_date')}>
+              <input
+                type="date"
+                className="form-input"
+                value={form.start_date}
+                onChange={e => setForm(f => ({ ...f, start_date: e.target.value }))}
+              />
+            </FormField>
+            <FormField label={t('campaigns.form_end_date')}>
+              <input
+                type="date"
+                className="form-input"
+                value={form.end_date}
+                onChange={e => setForm(f => ({ ...f, end_date: e.target.value }))}
+              />
+            </FormField>
+          </div>
+          <FormField label={t('campaigns.form_budget')}>
+            <input
+              type="number"
+              className="form-input"
+              placeholder={t('campaigns.form_budget_placeholder')}
+              value={form.budget || ''}
+              onChange={e => setForm(f => ({ ...f, budget: parseFloat(e.target.value) || 0 }))}
+              min="0"
+            />
+          </FormField>
         </div>
-        <form onSubmit={handleSubmit}>
-          <div className="modal-body">
-            <FormField label={t('campaigns.form_name')} required>
-              <input className="form-input" placeholder={t('campaigns.form_name_placeholder')} value={form.name} onChange={e => setForm(f => ({ ...f, name: e.target.value }))} />
-            </FormField>
-            <FormField label={t('campaigns.form_description')}>
-              <textarea className="form-textarea" placeholder={t('campaigns.form_description_placeholder')} value={form.description} onChange={e => setForm(f => ({ ...f, description: e.target.value }))} style={{ minHeight: '80px' }} />
-            </FormField>
-            <fieldset className="form-group" style={{ border: 0, padding: 0, margin: '0 0 18px' }}>
-              <legend className="form-label">{t('campaigns.form_platforms')}</legend>
-              <div className="platform-checks">
-                {PLATFORM_OPTIONS.map(p => (
-                  <label key={p.id} className={`platform-check ${form.platforms.includes(p.id) ? 'active' : ''}`}>
-                    <input
-                      type="checkbox"
-                      checked={form.platforms.includes(p.id)}
-                      onChange={() => togglePlatform(p.id)}
-                      style={{ margin: 0 }}
-                    />
-                    <span className={`platform-dot ${p.id}`} aria-hidden="true" />
-                    {p.label}
-                  </label>
-                ))}
-              </div>
-            </fieldset>
-            <div className="form-row">
-              <FormField label={t('campaigns.form_daily_target')}>
-                <input type="number" className="form-input" value={form.daily_target} onChange={e => setForm(f => ({ ...f, daily_target: parseInt(e.target.value) || 10 }))} min="1" max="100" />
-              </FormField>
-              <FormField label={t('campaigns.form_budget')}>
-                <input type="number" className="form-input" placeholder={t('campaigns.form_budget_placeholder')} value={form.budget || ''} onChange={e => setForm(f => ({ ...f, budget: parseFloat(e.target.value) || 0 }))} min="0" />
-              </FormField>
-            </div>
-            <h4 style={{ fontSize: '14px', fontWeight: '600', marginBottom: '12px', marginTop: '8px' }}>{t('campaigns.filter_criteria')}</h4>
-            <div className="form-row">
-              <FormField label={t('campaigns.form_min_followers')}>
-                <input type="number" className="form-input" value={form.filter_criteria.min_followers} onChange={e => setForm(f => ({ ...f, filter_criteria: { ...f.filter_criteria, min_followers: parseInt(e.target.value) || 0 } }))} />
-              </FormField>
-              <FormField label={t('campaigns.form_min_engagement')}>
-                <input type="number" step="0.1" className="form-input" value={form.filter_criteria.min_engagement} onChange={e => setForm(f => ({ ...f, filter_criteria: { ...f.filter_criteria, min_engagement: parseFloat(e.target.value) || 0 } }))} />
-              </FormField>
-            </div>
-            <FormField label={t('campaigns.form_categories')}>
-              <input className="form-input" placeholder={t('campaigns.form_categories_placeholder')} value={form.filter_criteria.categories} onChange={e => setForm(f => ({ ...f, filter_criteria: { ...f.filter_criteria, categories: e.target.value } }))} />
-            </FormField>
-          </div>
-          <div className="modal-footer">
-            <button type="button" className="btn btn-secondary" onClick={onClose}>{t('common.cancel')}</button>
-            <button type="submit" className="btn btn-primary" disabled={saving}>{saving ? t('campaigns.creating') : t('campaigns.create_campaign')}</button>
-          </div>
-        </form>
+        <div className="modal-footer">
+          <button type="button" className="btn btn-secondary" onClick={onClose}>{t('common.cancel')}</button>
+          <button type="submit" className="btn btn-primary" disabled={saving}>
+            {saving
+              ? (mode === 'edit' ? t('campaigns.saving') : t('campaigns.creating'))
+              : (mode === 'edit' ? t('campaigns.save_changes') : t('campaigns.create_campaign'))}
+          </button>
+        </div>
+      </form>
     </Modal>
   );
 }

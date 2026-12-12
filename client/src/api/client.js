@@ -133,11 +133,17 @@ export const auth = {
 
 export const api = {
   // Campaigns
-  getCampaigns: () => request('/campaigns'),
+  getCampaigns: (params = {}) => {
+    const q = new URLSearchParams();
+    if (params.status) q.set('status', params.status);
+    const qs = q.toString();
+    return request(`/campaigns${qs ? `?${qs}` : ''}`);
+  },
   getCampaign: (id) => request(`/campaigns/${id}`),
   createCampaign: (data) => request('/campaigns', { method: 'POST', body: data }),
   updateCampaign: (id, data) => request(`/campaigns/${id}`, { method: 'PUT', body: data }),
   deleteCampaign: (id) => request(`/campaigns/${id}`, { method: 'DELETE' }),
+  archiveCampaign: (id) => request(`/campaigns/${id}/archive`, { method: 'POST' }),
 
   // KOLs
   getKols: (campaignId, params = {}) => {
@@ -315,8 +321,17 @@ export const api = {
   // Streaming variant: returns { planId } right away; progress arrives on the
   // plan's SSE channel. Falls back to conductorPlan when EventSource is absent.
   conductorPlanStart: (goal, opts = {}) => request('/conductor/plan/start', { method: 'POST', body: { goal }, ...opts }),
-  listConductorPlans: () => request('/conductor/plans'),
+  listConductorPlans: (params = {}) => {
+    const q = new URLSearchParams();
+    if (params.status) q.set('status', params.status);
+    const qs = q.toString();
+    return request(`/conductor/plans${qs ? `?${qs}` : ''}`);
+  },
   getConductorPlan: (id) => request(`/conductor/plans/${id}`),
+  createConductorPlan: (data) => request('/conductor/plans', { method: 'POST', body: data }),
+  updateConductorPlan: (id, data) => request(`/conductor/plans/${id}`, { method: 'PUT', body: data }),
+  archiveConductorPlan: (id) => request(`/conductor/plans/${id}/archive`, { method: 'POST' }),
+  deleteConductorPlan: (id) => request(`/conductor/plans/${id}`, { method: 'DELETE' }),
   conductorRun: (planId) => request(`/conductor/plans/${planId}/run`, { method: 'POST' }),
   // SSE stream of a plan's build + execution progress. The server resolves the
   // workspace from the plan row, so no workspace param is sent (or trusted).
@@ -405,6 +420,11 @@ export const api = {
     const q = new URLSearchParams(params).toString();
     return request(`/admin/apify-runs${q ? '?' + q : ''}`);
   },
+  getApifyRun: (id) => request(`/admin/apify-runs/${id}`),
+  createApifyRun: (data) => request('/admin/apify-runs', { method: 'POST', body: data }),
+  updateApifyRun: (id, data) => request(`/admin/apify-runs/${id}`, { method: 'PUT', body: data }),
+  archiveApifyRun: (id) => request(`/admin/apify-runs/${id}/archive`, { method: 'POST' }),
+  deleteApifyRun: (id) => request(`/admin/apify-runs/${id}`, { method: 'DELETE' }),
   reapApifyRuns: () => request('/admin/apify-runs/reap', { method: 'POST' }),
 
   // Inbox sync via Apify (IG / TikTok comments)
