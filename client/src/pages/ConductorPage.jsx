@@ -30,6 +30,7 @@ export default function ConductorPage() {
   const [showCreatePlan, setShowCreatePlan] = useState(false);
   const [editingPlan, setEditingPlan] = useState(null);
   const [archivingId, setArchivingId] = useState(null);
+  const [deletingId, setDeletingId] = useState(null);
   const [inspectedPlan, setInspectedPlan] = useState(null);
   const [planElapsed, setPlanElapsed] = useState(0);
   const [planError, setPlanError] = useState('');
@@ -179,6 +180,21 @@ export default function ConductorPage() {
       toast.error(e.message || t('conductor.archive_failed'));
     }
     setArchivingId(null);
+  }
+
+  async function handleDeletePlan(p) {
+    if (!window.confirm(t('conductor.confirm_delete', { goal: p.goal }))) return;
+    setDeletingId(p.id);
+    try {
+      await api.deleteConductorPlan(p.id);
+      toast.success(t('conductor.deleted'));
+      if (currentPlan?.planId === p.id) setCurrentPlan(null);
+      if (inspectedPlan?.id === p.id) setInspectedPlan(null);
+      await loadRecent();
+    } catch (e) {
+      toast.error(e.message || t('conductor.delete_failed'));
+    }
+    setDeletingId(null);
   }
 
   function resetPlanUi() {
@@ -778,12 +794,19 @@ export default function ConductorPage() {
                         {p.status !== 'archived' && (
                           <button
                             className="btn btn-secondary btn-sm"
-                            disabled={archivingId === p.id}
+                            disabled={archivingId === p.id || deletingId === p.id}
                             onClick={() => handleArchivePlan(p)}
                           >
                             {archivingId === p.id ? t('conductor.archiving') : t('conductor.archive')}
                           </button>
                         )}
+                        <button
+                          className="btn btn-secondary btn-sm"
+                          disabled={deletingId === p.id || archivingId === p.id}
+                          onClick={() => handleDeletePlan(p)}
+                        >
+                          {deletingId === p.id ? t('conductor.deleting') : t('conductor.delete')}
+                        </button>
                       </div>
                     </td>
                   </tr>

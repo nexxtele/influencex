@@ -240,6 +240,31 @@ async function softArchiveConductorPlan(db, planId, workspaceId) {
   return { ok: json({ success: true, status: 'archived', id: planId }) };
 }
 
+/** Hard-delete a conductor plan. Same attachment guard as soft-archive. */
+async function hardDeleteConductorPlan(db, planId, workspaceId) {
+  const existing = await db.prepare(
+    `SELECT id, status, plan FROM conductor_plans WHERE id = ? AND workspace_id = ?`
+  ).bind(planId, workspaceId).first();
+  if (!existing) return { error: json({ error: 'Plan not found' }, 404) };
+  const counts = conductorAttachmentCounts(existing);
+  if (counts.jobs > 0 || counts.runs > 0) {
+    return {
+      error: json({
+        error: 'Cannot delete plan while runs or jobs are still attached',
+        code: 'CONDUCTOR_HAS_ATTACHMENTS',
+        runs: counts.runs,
+        jobs: counts.jobs,
+        status: counts.status,
+      }, 409),
+    };
+  }
+  const result = await db.prepare(
+    `DELETE FROM conductor_plans WHERE id = ? AND workspace_id = ?`
+  ).bind(planId, workspaceId).run();
+  if (!result.meta?.changes) return { error: json({ error: 'Plan not found' }, 404) };
+  return { ok: json({ success: true, deleted: true, id: planId }) };
+}
+
 async function persistConductorPlan(env, { workspace, user, goal, status = 'pending_approval', plan = null }) {
   const planObj = plan || stubConductorPlan(goal);
   const planId = crypto.randomUUID();
@@ -905,8 +930,8 @@ export async function handleAppApi(request, env, path) {
   }
 
   // ---- Conductor plans CRUD ----
-  // List/create/edit/soft-archive without LLM. Build Plan (/plan, /plan/start) still
-  // persists a Workers stub (full LLM generation is not available here).
+  // List/create/edit/soft-archive (POST …/archive) + hard DELETE without LLM.
+  // Build Plan (/plan, /plan/start) still persists a Workers stub (full LLM not available).
   // Agent step execution stays stubbed; true LLM agent run remains 501 elsewhere.
 
   if (method === 'GET' && path === '/api/conductor/plans') {
@@ -1084,7 +1109,7 @@ export async function handleAppApi(request, env, path) {
     }
     if (method === 'DELETE') {
       return withAuth(env, request, 'agent.run', async ({ workspace }) => {
-        const result = await softArchiveConductorPlan(env.DB, planId, workspace.id);
+        const result = await hardDeleteConductorPlan(env.DB, planId, workspace.id);
         return result.error || result.ok;
       });
     }
