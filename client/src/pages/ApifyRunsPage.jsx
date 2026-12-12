@@ -49,10 +49,26 @@ export default function ApifyRunsPage() {
   const [editing, setEditing] = useState(null);
   const [archivingId, setArchivingId] = useState(null);
   const [deletingId, setDeletingId] = useState(null);
+  const [openMenuId, setOpenMenuId] = useState(null);
 
   const isPlatformAdmin = user?.role === 'admin';
 
   useEffect(() => { if (isPlatformAdmin) loadRuns(); }, [isPlatformAdmin, statusFilter, tab]);
+
+  useEffect(() => {
+    if (!openMenuId) return undefined;
+    const onDoc = (e) => {
+      if (e.target?.closest?.(`[data-row-actions="${openMenuId}"]`)) return;
+      setOpenMenuId(null);
+    };
+    const onKey = (e) => { if (e.key === 'Escape') setOpenMenuId(null); };
+    document.addEventListener('mousedown', onDoc);
+    document.addEventListener('keydown', onKey);
+    return () => {
+      document.removeEventListener('mousedown', onDoc);
+      document.removeEventListener('keydown', onKey);
+    };
+  }, [openMenuId]);
 
   async function loadRuns() {
     setLoading(true);
@@ -131,14 +147,14 @@ export default function ApifyRunsPage() {
           <h2>{t('apify.runs_title')}</h2>
           <p>{t('apify.runs_subtitle')}{thresholdMin ? ` · ${t('apify.threshold_label', { min: thresholdMin })}` : ''}</p>
         </div>
-        <div style={{ display: 'flex', gap: 8 }}>
-          <button className="btn btn-secondary btn-sm" onClick={loadRuns} disabled={loading}>
+        <div className="btn-group" role="group" aria-label={t('apify.col_actions')}>
+          <button type="button" className="btn btn-secondary btn-sm" onClick={loadRuns} disabled={loading}>
             {t('common.refresh')}
           </button>
-          <button className="btn btn-secondary btn-sm" onClick={handleReap} disabled={reaping}>
+          <button type="button" className="btn btn-secondary btn-sm" onClick={handleReap} disabled={reaping}>
             {reaping ? t('common.loading') : t('apify.reap_now')}
           </button>
-          <button className="btn btn-primary btn-sm" onClick={() => setShowCreate(true)}>
+          <button type="button" className="btn btn-primary btn-sm" onClick={() => setShowCreate(true)}>
             {t('apify.new_run')}
           </button>
         </div>
@@ -247,32 +263,69 @@ export default function ApifyRunsPage() {
                       {r.error_message || '—'}
                     </td>
                     <td>
-                      <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap' }}>
+                      <div className="row-actions" data-row-actions={r.id}>
                         <button
                           type="button"
                           className="btn btn-secondary btn-sm"
-                          onClick={() => setEditing(r)}
+                          aria-haspopup="menu"
+                          aria-expanded={openMenuId === r.id}
+                          aria-label={t('apify.actions_menu_label', { actor: r.actor_id })}
+                          onClick={() => setOpenMenuId(openMenuId === r.id ? null : r.id)}
                         >
-                          {t('apify.edit')}
+                          {t('apify.col_actions')}
+                          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" width="14" height="14" aria-hidden="true" style={{ marginLeft: 6, opacity: 0.7 }}>
+                            <polyline points="6 9 12 15 18 9" />
+                          </svg>
                         </button>
-                        {tab === 'active' && (
-                          <button
-                            type="button"
-                            className="btn btn-secondary btn-sm"
-                            disabled={archivingId === r.id || deletingId === r.id}
-                            onClick={() => handleArchive(r)}
-                          >
-                            {archivingId === r.id ? t('apify.archiving') : t('apify.archive')}
-                          </button>
+                        {openMenuId === r.id && (
+                          <div className="row-actions-menu" role="menu">
+                            <button
+                              type="button"
+                              role="menuitem"
+                              className="row-actions-menu-item"
+                              onClick={() => { setOpenMenuId(null); setShowCreate(true); }}
+                            >
+                              {t('apify.new_run')}
+                            </button>
+                            <button
+                              type="button"
+                              role="menuitem"
+                              className="row-actions-menu-item"
+                              onClick={() => { setOpenMenuId(null); setEditing(r); }}
+                            >
+                              {t('apify.edit')}
+                            </button>
+                            {tab === 'active' && (
+                              <button
+                                type="button"
+                                role="menuitem"
+                                className="row-actions-menu-item"
+                                disabled={archivingId === r.id || deletingId === r.id}
+                                onClick={() => { setOpenMenuId(null); handleArchive(r); }}
+                              >
+                                {archivingId === r.id ? t('apify.archiving') : t('apify.archive')}
+                              </button>
+                            )}
+                            <button
+                              type="button"
+                              role="menuitem"
+                              className="row-actions-menu-item"
+                              disabled={deletingId === r.id || archivingId === r.id}
+                              onClick={() => { setOpenMenuId(null); handleDelete(r); }}
+                            >
+                              {deletingId === r.id ? t('apify.deleting') : t('apify.delete')}
+                            </button>
+                            <button
+                              type="button"
+                              role="menuitem"
+                              className="row-actions-menu-item"
+                              disabled={reaping}
+                              onClick={() => { setOpenMenuId(null); handleReap(); }}
+                            >
+                              {reaping ? t('common.loading') : t('apify.reap_now')}
+                            </button>
+                          </div>
                         )}
-                        <button
-                          type="button"
-                          className="btn btn-secondary btn-sm"
-                          disabled={deletingId === r.id || archivingId === r.id}
-                          onClick={() => handleDelete(r)}
-                        >
-                          {deletingId === r.id ? t('apify.deleting') : t('apify.delete')}
-                        </button>
                       </div>
                     </td>
                   </tr>
