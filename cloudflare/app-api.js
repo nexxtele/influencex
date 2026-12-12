@@ -42,6 +42,80 @@ function parseMaybeJson(value) {
   }
 }
 
+/** Express-compatible campaign row for the Campaigns SPA. */
+function formatCampaign(row, stats = null) {
+  if (!row) return row;
+  const platforms = parseMaybeJson(row.platforms) || [];
+  return {
+    ...row,
+    brief: row.description || '',
+    platforms,
+    filter_criteria: parseMaybeJson(row.filter_criteria) || {},
+    target_platforms: parseMaybeJson(row.target_platforms) || platforms,
+    kol_total: stats ? (stats.total || 0) : (row.kol_total || 0),
+    kol_approved: stats ? (stats.approved || 0) : (row.kol_approved || 0),
+  };
+}
+
+async function loadCampaignKolStats(db, workspaceId) {
+  const { results } = await db.prepare(
+    `SELECT campaign_id,
+            COUNT(*) AS total,
+            SUM(CASE WHEN status = 'approved' THEN 1 ELSE 0 END) AS approved
+     FROM kols
+     WHERE workspace_id = ?
+     GROUP BY campaign_id`
+  ).bind(workspaceId).all();
+  const map = new Map();
+  for (const row of results || []) {
+    map.set(row.campaign_id, {
+      total: Number(row.total) || 0,
+      approved: Number(row.approved) || 0,
+    });
+  }
+  return map;
+}
+
+async function campaignAttachmentCounts(db, campaignId, workspaceId) {
+  const contacts = await db.prepare(
+    `SELECT COUNT(*) AS n FROM contacts WHERE campaign_id = ? AND workspace_id = ?`
+  ).bind(campaignId, workspaceId).first();
+  const jobs = await db.prepare(
+    `SELECT COUNT(*) AS n FROM pipeline_jobs WHERE campaign_id = ? AND workspace_id = ?`
+  ).bind(campaignId, workspaceId).first();
+  return {
+    contacts: Number(contacts?.n) || 0,
+    jobs: Number(jobs?.n) || 0,
+  };
+}
+
+/** Soft-archive (status=archived). Blocks when contacts or pipeline jobs remain. */
+async function softArchiveCampaign(db, campaignId, workspaceId) {
+  const existing = await db.prepare(
+    `SELECT id, status FROM campaigns WHERE id = ? AND workspace_id = ?`
+  ).bind(campaignId, workspaceId).first();
+  if (!existing) return { error: json({ error: 'Campaign not found' }, 404) };
+  if (existing.status === 'archived') {
+    return { ok: json({ success: true, status: 'archived', id: campaignId }) };
+  }
+  const counts = await campaignAttachmentCounts(db, campaignId, workspaceId);
+  if (counts.contacts > 0 || counts.jobs > 0) {
+    return {
+      error: json({
+        error: 'Cannot archive campaign while jobs or contacts are still attached',
+        code: 'CAMPAIGN_HAS_ATTACHMENTS',
+        contacts: counts.contacts,
+        jobs: counts.jobs,
+      }, 409),
+    };
+  }
+  const now = new Date().toISOString();
+  await db.prepare(
+    `UPDATE campaigns SET status = 'archived', updated_at = ? WHERE id = ? AND workspace_id = ?`
+  ).bind(now, campaignId, workspaceId).run();
+  return { ok: json({ success: true, status: 'archived', id: campaignId }) };
+}
+
 /**
  * @returns {Promise<Response|null>} null if not handled
  */
@@ -81,17 +155,23 @@ export async function handleAppApi(request, env, path) {
   }
 
   // ---- Campaigns ----
+  // Soft-archive via DELETE or POST …/archive; blocked while contacts or pipeline_jobs attached.
+
   if (method === 'GET' && path === '/api/campaigns') {
     return withAuth(env, request, 'campaign.read', async ({ workspace }) => {
-      const { results } = await env.DB.prepare(
-        `SELECT * FROM campaigns WHERE workspace_id = ? ORDER BY created_at DESC`
-      ).bind(workspace.id).all();
-      const rows = (results || []).map((c) => ({
-        ...c,
-        platforms: parseMaybeJson(c.platforms) || [],
-        filter_criteria: parseMaybeJson(c.filter_criteria) || {},
-        target_platforms: parseMaybeJson(c.target_platforms) || parseMaybeJson(c.platforms) || [],
-      }));
+      const url = new URL(request.url);
+      const statusFilter = (url.searchParams.get('status') || '').toLowerCase();
+      let sql = `SELECT * FROM campaigns WHERE workspace_id = ?`;
+      const binds = [workspace.id];
+      if (statusFilter === 'archived') {
+        sql += ` AND status = 'archived'`;
+      } else if (statusFilter === 'active' || statusFilter === 'open') {
+        sql += ` AND (status IS NULL OR status != 'archived')`;
+      }
+      sql += ` ORDER BY created_at DESC`;
+      const { results } = await env.DB.prepare(sql).bind(...binds).all();
+      const statsMap = await loadCampaignKolStats(env.DB, workspace.id);
+      const rows = (results || []).map((c) => formatCampaign(c, statsMap.get(c.id)));
       return json(rows);
     });
   }
@@ -99,17 +179,25 @@ export async function handleAppApi(request, env, path) {
   if (method === 'POST' && path === '/api/campaigns') {
     return withAuth(env, request, 'campaign.create', async ({ workspace }) => {
       const body = await readJson(request);
+      const name = (body.name || '').trim();
+      if (!name) return json({ error: 'name is required' }, 400);
       const id = newId('camp');
       const now = new Date().toISOString();
       const platforms = body.platforms || body.target_platforms || [];
+      const description = body.description ?? body.brief ?? body.product_desc ?? null;
+      const startDate = body.start_date || body.startDate || null;
+      const endDate = body.end_date || body.endDate || null;
       await env.DB.prepare(
-        `INSERT INTO campaigns (id, workspace_id, name, description, platforms, daily_target, filter_criteria, budget, status, product_name, product_desc, target_platforms, created_at, updated_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+        `INSERT INTO campaigns (
+           id, workspace_id, name, description, platforms, daily_target, filter_criteria,
+           budget, status, product_name, product_desc, target_platforms,
+           start_date, end_date, created_at, updated_at
+         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
       ).bind(
         id,
         workspace.id,
-        body.name || 'Untitled campaign',
-        body.description || body.product_desc || null,
+        name,
+        description,
         JSON.stringify(platforms),
         body.daily_target ?? 10,
         JSON.stringify(body.filter_criteria || {}),
@@ -118,18 +206,24 @@ export async function handleAppApi(request, env, path) {
         body.product_name || null,
         body.product_desc || null,
         JSON.stringify(platforms),
+        startDate,
+        endDate,
         now,
         now
       ).run();
       const row = await env.DB.prepare(
         `SELECT * FROM campaigns WHERE id = ? AND workspace_id = ?`
       ).bind(id, workspace.id).first();
-      return json({
-        ...row,
-        platforms: parseMaybeJson(row?.platforms) || [],
-        filter_criteria: parseMaybeJson(row?.filter_criteria) || {},
-        target_platforms: parseMaybeJson(row?.target_platforms) || platforms,
-      }, 201);
+      return json(formatCampaign(row, { total: 0, approved: 0 }), 201);
+    });
+  }
+
+  const campaignArchiveMatch = path.match(/^\/api\/campaigns\/([^/]+)\/archive$/);
+  if (campaignArchiveMatch && method === 'POST') {
+    const campaignId = decodeURIComponent(campaignArchiveMatch[1]);
+    return withAuth(env, request, 'campaign.delete', async ({ workspace }) => {
+      const result = await softArchiveCampaign(env.DB, campaignId, workspace.id);
+      return result.error || result.ok;
     });
   }
 
@@ -142,24 +236,40 @@ export async function handleAppApi(request, env, path) {
           `SELECT * FROM campaigns WHERE id = ? AND workspace_id = ?`
         ).bind(campaignId, workspace.id).first();
         if (!row) return json({ error: 'Campaign not found' }, 404);
-        return json({
-          ...row,
-          platforms: parseMaybeJson(row.platforms) || [],
-          filter_criteria: parseMaybeJson(row.filter_criteria) || {},
-          target_platforms: parseMaybeJson(row.target_platforms) || parseMaybeJson(row.platforms) || [],
-        });
+        const statsMap = await loadCampaignKolStats(env.DB, workspace.id);
+        return json(formatCampaign(row, statsMap.get(row.id)));
       });
     }
     if (method === 'PUT' || method === 'PATCH') {
       return withAuth(env, request, 'campaign.update', async ({ workspace }) => {
         const body = await readJson(request);
         const existing = await env.DB.prepare(
-          `SELECT id FROM campaigns WHERE id = ? AND workspace_id = ?`
+          `SELECT id, status FROM campaigns WHERE id = ? AND workspace_id = ?`
         ).bind(campaignId, workspace.id).first();
         if (!existing) return json({ error: 'Campaign not found' }, 404);
+
+        // Soft-archive via status field uses the same attachment guard.
+        if (body.status === 'archived' && existing.status !== 'archived') {
+          const result = await softArchiveCampaign(env.DB, campaignId, workspace.id);
+          if (result.error) return result.error;
+        }
+
         const platformsJson = body.platforms != null || body.target_platforms != null
           ? JSON.stringify(body.platforms || body.target_platforms)
           : null;
+        const description = body.description !== undefined
+          ? body.description
+          : (body.brief !== undefined ? body.brief : null);
+        const startDate = body.start_date !== undefined
+          ? body.start_date
+          : (body.startDate !== undefined ? body.startDate : null);
+        const endDate = body.end_date !== undefined
+          ? body.end_date
+          : (body.endDate !== undefined ? body.endDate : null);
+        // Empty string clears dates; null means leave unchanged (COALESCE).
+        const startBind = startDate === '' ? '' : startDate;
+        const endBind = endDate === '' ? '' : endDate;
+
         await env.DB.prepare(
           `UPDATE campaigns SET
              name = COALESCE(?, name),
@@ -172,11 +282,13 @@ export async function handleAppApi(request, env, path) {
              target_platforms = COALESCE(?, target_platforms),
              budget = COALESCE(?, budget),
              status = COALESCE(?, status),
+             start_date = CASE WHEN ? IS NOT NULL THEN ? ELSE start_date END,
+             end_date = CASE WHEN ? IS NOT NULL THEN ? ELSE end_date END,
              updated_at = ?
            WHERE id = ? AND workspace_id = ?`
         ).bind(
           body.name ?? null,
-          body.description ?? null,
+          description,
           platformsJson,
           body.daily_target ?? null,
           body.filter_criteria != null ? JSON.stringify(body.filter_criteria) : null,
@@ -184,7 +296,11 @@ export async function handleAppApi(request, env, path) {
           body.product_desc ?? null,
           platformsJson,
           body.budget ?? null,
-          body.status ?? null,
+          body.status === 'archived' ? 'archived' : (body.status ?? null),
+          startBind,
+          startBind === '' ? null : startBind,
+          endBind,
+          endBind === '' ? null : endBind,
           new Date().toISOString(),
           campaignId,
           workspace.id
@@ -192,21 +308,14 @@ export async function handleAppApi(request, env, path) {
         const row = await env.DB.prepare(
           `SELECT * FROM campaigns WHERE id = ? AND workspace_id = ?`
         ).bind(campaignId, workspace.id).first();
-        return json({
-          ...row,
-          platforms: parseMaybeJson(row?.platforms) || [],
-          filter_criteria: parseMaybeJson(row?.filter_criteria) || {},
-          target_platforms: parseMaybeJson(row?.target_platforms) || parseMaybeJson(row?.platforms) || [],
-        });
+        const statsMap = await loadCampaignKolStats(env.DB, workspace.id);
+        return json(formatCampaign(row, statsMap.get(row?.id)));
       });
     }
     if (method === 'DELETE') {
       return withAuth(env, request, 'campaign.delete', async ({ workspace }) => {
-        const result = await env.DB.prepare(
-          `DELETE FROM campaigns WHERE id = ? AND workspace_id = ?`
-        ).bind(campaignId, workspace.id).run();
-        if (!result.meta?.changes) return json({ error: 'Campaign not found' }, 404);
-        return json({ success: true });
+        const result = await softArchiveCampaign(env.DB, campaignId, workspace.id);
+        return result.error || result.ok;
       });
     }
   }

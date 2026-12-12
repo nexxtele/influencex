@@ -133,11 +133,17 @@ export const auth = {
 
 export const api = {
   // Campaigns
-  getCampaigns: () => request('/campaigns'),
+  getCampaigns: (params = {}) => {
+    const q = new URLSearchParams();
+    if (params.status) q.set('status', params.status);
+    const qs = q.toString();
+    return request(`/campaigns${qs ? `?${qs}` : ''}`);
+  },
   getCampaign: (id) => request(`/campaigns/${id}`),
   createCampaign: (data) => request('/campaigns', { method: 'POST', body: data }),
   updateCampaign: (id, data) => request(`/campaigns/${id}`, { method: 'PUT', body: data }),
   deleteCampaign: (id) => request(`/campaigns/${id}`, { method: 'DELETE' }),
+  archiveCampaign: (id) => request(`/campaigns/${id}/archive`, { method: 'POST' }),
 
   // KOLs
   getKols: (campaignId, params = {}) => {
