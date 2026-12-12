@@ -2057,6 +2057,80 @@ export async function handleAppApi(request, env, path) {
     });
   }
 
+  // ---- Platform-admin Apify runs (ops) ----
+  // Matches Express: requirePlatformAdmin + list across all workspaces (intentional).
+  // No live Apify API on Workers — D1-backed rows only; reap flips stuck running → timeout.
+
+  const APIFY_STUCK_THRESHOLD_MINUTES = 60;
+
+  if (method === 'GET' && path === '/api/admin/apify-runs') {
+    return withAuth(env, request, null, async ({ user }) => {
+      if (user.role !== 'admin') {
+        return json({ error: 'Only platform admins can perform this action' }, 403);
+      }
+      const url = new URL(request.url);
+      const status = (url.searchParams.get('status') || '').trim() || null;
+      const limit = Math.min(parseInt(url.searchParams.get('limit') || '100', 10) || 100, 500);
+      try {
+        let sql = `SELECT id, workspace_id, actor_id, run_id, status, cost_usd, duration_ms,
+                          error_message, started_at, finished_at
+                   FROM apify_runs`;
+        const binds = [];
+        if (status) {
+          sql += ` WHERE status = ?`;
+          binds.push(status);
+        }
+        sql += ` ORDER BY started_at DESC LIMIT ?`;
+        binds.push(limit);
+        const { results } = await env.DB.prepare(sql).bind(...binds).all();
+        return json({
+          runs: results || [],
+          threshold_minutes: APIFY_STUCK_THRESHOLD_MINUTES,
+        });
+      } catch (e) {
+        // Table missing → empty list (migration not applied yet).
+        return json({
+          runs: [],
+          threshold_minutes: APIFY_STUCK_THRESHOLD_MINUTES,
+          note: String(e?.message || e),
+        });
+      }
+    });
+  }
+
+  if (method === 'POST' && path === '/api/admin/apify-runs/reap') {
+    return withAuth(env, request, null, async ({ user }) => {
+      if (user.role !== 'admin') {
+        return json({ error: 'Only platform admins can perform this action' }, 403);
+      }
+      const cutoff = new Date(Date.now() - APIFY_STUCK_THRESHOLD_MINUTES * 60 * 1000).toISOString();
+      let reaped = 0;
+      try {
+        const { results } = await env.DB.prepare(
+          `SELECT id FROM apify_runs WHERE status = 'running' AND started_at < ?`
+        ).bind(cutoff).all();
+        for (const row of results || []) {
+          await env.DB.prepare(
+            `UPDATE apify_runs
+             SET status = 'timeout',
+                 error_message = ?,
+                 finished_at = CURRENT_TIMESTAMP
+             WHERE id = ?`
+          ).bind(`Reaped by watchdog after ${APIFY_STUCK_THRESHOLD_MINUTES} min`, row.id).run();
+          reaped++;
+        }
+      } catch (e) {
+        return json({
+          reaped: 0,
+          cutoff,
+          error: String(e?.message || e),
+          stub: true,
+        });
+      }
+      return json({ reaped, cutoff, stub: true });
+    });
+  }
+
   // Explicit 501 for known write/side-effect routes that need Node
   const nodeOnly = [
     [/^\/api\/pipeline\/process/, 'Pipeline scrape/write needs Node'],
