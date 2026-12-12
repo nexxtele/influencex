@@ -1329,17 +1329,134 @@ export async function handleAppApi(request, env, path) {
     });
   }
 
+  // Legacy alias — SPA uses /api/inbox-messages (below).
   if (method === 'GET' && path === '/api/inbox') {
-    return withAuth(env, request, 'data.read', async ({ workspace }) => {
+    return withAuth(env, request, 'contact.read', async ({ workspace }) => {
       try {
         const { results } = await env.DB.prepare(
-          `SELECT * FROM inbox_messages WHERE workspace_id = ? ORDER BY created_at DESC LIMIT 100`
+          `SELECT id, platform, kind, external_id, thread_id, author_handle, author_name,
+                  author_avatar_url, text, url, sentiment, priority, status, assignee_user_id,
+                  draft_reply, replied_at, occurred_at, fetched_at, tags
+           FROM inbox_messages WHERE workspace_id = ?
+           ORDER BY COALESCE(occurred_at, fetched_at) DESC LIMIT 100`
         ).bind(workspace.id).all();
-        return json(results || []);
+        return json({
+          messages: (results || []).map(mapInboxRow),
+          count: (results || []).length,
+          by_status: {},
+        });
       } catch {
-        return json([]);
+        return json({ messages: [], count: 0, by_status: {} });
       }
     });
+  }
+
+  function mapInboxRow(r) {
+    let tags = [];
+    try {
+      tags = typeof r.tags === 'string' ? JSON.parse(r.tags || '[]') : (r.tags || []);
+    } catch { tags = []; }
+    return {
+      id: r.id,
+      platform: r.platform || '',
+      kind: r.kind || 'comment',
+      external_id: r.external_id || null,
+      thread_id: r.thread_id || null,
+      author_handle: r.author_handle || r.author || '',
+      author_name: r.author_name || '',
+      author_avatar_url: r.author_avatar_url || '',
+      text: r.text || r.body || '',
+      url: r.url || '',
+      sentiment: r.sentiment || null,
+      priority: r.priority || 'normal',
+      status: r.status || 'open',
+      assignee_user_id: r.assignee_user_id || null,
+      draft_reply: r.draft_reply || '',
+      replied_at: r.replied_at || null,
+      occurred_at: r.occurred_at || null,
+      fetched_at: r.fetched_at || null,
+      tags: Array.isArray(tags) ? tags : [],
+    };
+  }
+
+  // Community Inbox — list + status chips (empty OK; Apify sync / agent run stay 501)
+  if (method === 'GET' && path === '/api/inbox-messages') {
+    return withAuth(env, request, 'contact.read', async ({ workspace }) => {
+      const url = new URL(request.url);
+      const clauses = ['workspace_id = ?'];
+      const params = [workspace.id];
+      for (const col of ['status', 'platform', 'priority', 'sentiment']) {
+        const v = (url.searchParams.get(col) || '').trim();
+        if (v) { clauses.push(`${col} = ?`); params.push(v); }
+      }
+      const limitRaw = parseInt(url.searchParams.get('limit') || '50', 10);
+      const offsetRaw = parseInt(url.searchParams.get('offset') || '0', 10);
+      const limit = Number.isFinite(limitRaw) && limitRaw > 0 ? Math.min(limitRaw, 200) : 50;
+      const offset = Number.isFinite(offsetRaw) && offsetRaw > 0 ? offsetRaw : 0;
+
+      try {
+        const listParams = [...params, limit, offset];
+        const { results } = await env.DB.prepare(
+          `SELECT id, platform, kind, external_id, thread_id, author_handle, author_name,
+                  author_avatar_url, text, url, sentiment, priority, status, assignee_user_id,
+                  draft_reply, replied_at, occurred_at, fetched_at, tags
+           FROM inbox_messages
+           WHERE ${clauses.join(' AND ')}
+           ORDER BY COALESCE(occurred_at, fetched_at) DESC
+           LIMIT ? OFFSET ?`
+        ).bind(...listParams).all();
+
+        const { results: countRows } = await env.DB.prepare(
+          `SELECT status, COUNT(*) AS c FROM inbox_messages WHERE workspace_id = ? GROUP BY status`
+        ).bind(workspace.id).all();
+        const byStatus = {};
+        for (const row of countRows || []) {
+          byStatus[row.status || 'open'] = parseInt(row.c, 10) || 0;
+        }
+
+        const messages = (results || []).map(mapInboxRow);
+        return json({ messages, count: messages.length, by_status: byStatus });
+      } catch {
+        return json({ messages: [], count: 0, by_status: {} });
+      }
+    });
+  }
+
+  const inboxPatchMatch = path.match(/^\/api\/inbox-messages\/([^/]+)$/);
+  if (inboxPatchMatch && method === 'PATCH') {
+    return withAuth(env, request, 'contact.update', async ({ workspace }) => {
+      const id = decodeURIComponent(inboxPatchMatch[1]);
+      const body = await readJson(request);
+      const allowed = ['status', 'priority', 'assignee_user_id', 'draft_reply', 'sentiment'];
+      const sets = [];
+      const params = [];
+      for (const col of allowed) {
+        if (body[col] !== undefined) { sets.push(`${col} = ?`); params.push(body[col]); }
+      }
+      if (sets.length === 0) return json({ error: 'No updatable fields provided' }, 400);
+      if (body.status === 'resolved' && body.mark_replied) {
+        sets.push('replied_at = CURRENT_TIMESTAMP');
+      }
+      params.push(id, workspace.id);
+      try {
+        const result = await env.DB.prepare(
+          `UPDATE inbox_messages SET ${sets.join(', ')} WHERE id = ? AND workspace_id = ?`
+        ).bind(...params).run();
+        if ((result.meta?.changes || 0) === 0) {
+          return json({ error: 'inbox_message not found' }, 404);
+        }
+        return json({ success: true });
+      } catch (e) {
+        return json({ error: String(e?.message || e) }, 500);
+      }
+    });
+  }
+
+  if (method === 'POST' && path === '/api/inbox-messages/sync-apify') {
+    return withAuth(env, request, 'data.read', async () => json({
+      error: 'Inbox Apify sync needs Node/Containers (Apify actors)',
+      code: 'WORKERS_UNSUPPORTED',
+    }, 501));
   }
 
   if (method === 'GET' && (path === '/api/email-templates' || path === '/api/email-templates/all')) {
