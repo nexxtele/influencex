@@ -45,6 +45,7 @@ export default function CampaignList() {
   const [loading, setLoading] = useState(true);
   const [loadError, setLoadError] = useState(null);
   const [archivingId, setArchivingId] = useState(null);
+  const [deletingId, setDeletingId] = useState(null);
   const navigate = useNavigate();
   const toast = useToast();
 
@@ -78,6 +79,20 @@ export default function CampaignList() {
       toast.error(err.message || t('campaigns.archive_failed'));
     }
     setArchivingId(null);
+  };
+
+  const handleDelete = async (e, campaign) => {
+    e.stopPropagation();
+    if (!window.confirm(t('campaigns.confirm_delete', { name: campaign.name }))) return;
+    setDeletingId(campaign.id);
+    try {
+      await api.deleteCampaign(campaign.id);
+      toast.success(t('campaigns.deleted'));
+      await loadCampaigns();
+    } catch (err) {
+      toast.error(err.message || t('campaigns.delete_failed'));
+    }
+    setDeletingId(null);
   };
 
   return (
@@ -178,13 +193,21 @@ export default function CampaignList() {
                       <button
                         type="button"
                         className="btn btn-secondary btn-sm"
-                        disabled={archivingId === c.id}
+                        disabled={archivingId === c.id || deletingId === c.id}
                         onClick={(e) => handleArchive(e, c)}
                       >
                         {archivingId === c.id ? t('campaigns.archiving') : t('campaigns.archive')}
                       </button>
                     </>
                   )}
+                  <button
+                    type="button"
+                    className="btn btn-secondary btn-sm"
+                    disabled={deletingId === c.id || archivingId === c.id}
+                    onClick={(e) => handleDelete(e, c)}
+                  >
+                    {deletingId === c.id ? t('campaigns.deleting') : t('campaigns.delete')}
+                  </button>
                 </div>
               </div>
             );

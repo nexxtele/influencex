@@ -116,6 +116,30 @@ async function softArchiveCampaign(db, campaignId, workspaceId) {
   return { ok: json({ success: true, status: 'archived', id: campaignId }) };
 }
 
+/** Hard-delete a campaign. Same attachment guard as soft-archive. */
+async function hardDeleteCampaign(db, campaignId, workspaceId) {
+  const existing = await db.prepare(
+    `SELECT id FROM campaigns WHERE id = ? AND workspace_id = ?`
+  ).bind(campaignId, workspaceId).first();
+  if (!existing) return { error: json({ error: 'Campaign not found' }, 404) };
+  const counts = await campaignAttachmentCounts(db, campaignId, workspaceId);
+  if (counts.contacts > 0 || counts.jobs > 0) {
+    return {
+      error: json({
+        error: 'Cannot delete campaign while jobs or contacts are still attached',
+        code: 'CAMPAIGN_HAS_ATTACHMENTS',
+        contacts: counts.contacts,
+        jobs: counts.jobs,
+      }, 409),
+    };
+  }
+  const result = await db.prepare(
+    `DELETE FROM campaigns WHERE id = ? AND workspace_id = ?`
+  ).bind(campaignId, workspaceId).run();
+  if (!result.meta?.changes) return { error: json({ error: 'Campaign not found' }, 404) };
+  return { ok: json({ success: true, deleted: true, id: campaignId }) };
+}
+
 /** Deterministic stub plan when LLM keys are unavailable on Workers. */
 function stubConductorPlan(goal) {
   const g = String(goal || '').trim() || 'Untitled goal';
@@ -335,7 +359,7 @@ export async function handleAppApi(request, env, path) {
   }
 
   // ---- Campaigns ----
-  // Soft-archive via DELETE or POST …/archive; blocked while contacts or pipeline_jobs attached.
+  // Soft-archive via POST …/archive; hard DELETE removes the row. Both block on contacts/jobs.
 
   if (method === 'GET' && path === '/api/campaigns') {
     return withAuth(env, request, 'campaign.read', async ({ workspace }) => {
@@ -494,7 +518,7 @@ export async function handleAppApi(request, env, path) {
     }
     if (method === 'DELETE') {
       return withAuth(env, request, 'campaign.delete', async ({ workspace }) => {
-        const result = await softArchiveCampaign(env.DB, campaignId, workspace.id);
+        const result = await hardDeleteCampaign(env.DB, campaignId, workspace.id);
         return result.error || result.ok;
       });
     }
