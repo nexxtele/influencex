@@ -3,6 +3,8 @@ import { api, toastApiError } from '../api/client';
 import { useCampaign } from '../CampaignContext';
 import { useToast } from '../components/Toast';
 import { useI18n } from '../i18n';
+import Modal from '../components/Modal';
+import FormField from '../components/FormField';
 
 /**
  * Conductor UI — describe a goal in natural language, Claude produces a
@@ -24,6 +26,10 @@ export default function ConductorPage() {
   const [isPlanning, setIsPlanning] = useState(false);
   const [isRunning, setIsRunning] = useState(false);
   const [recentPlans, setRecentPlans] = useState([]);
+  const [plansTab, setPlansTab] = useState('active');
+  const [showCreatePlan, setShowCreatePlan] = useState(false);
+  const [editingPlan, setEditingPlan] = useState(null);
+  const [archivingId, setArchivingId] = useState(null);
   const [inspectedPlan, setInspectedPlan] = useState(null);
   const [planElapsed, setPlanElapsed] = useState(0);
   const [planError, setPlanError] = useState('');
@@ -67,7 +73,7 @@ export default function ConductorPage() {
     },
   ];
 
-  useEffect(() => { loadRecent(); }, []);
+  useEffect(() => { loadRecent(); }, [plansTab]);
 
   const closeStream = useCallback(() => {
     if (streamRef.current) {
@@ -127,9 +133,52 @@ export default function ConductorPage() {
 
   async function loadRecent() {
     try {
-      const r = await api.listConductorPlans();
+      const r = await api.listConductorPlans({
+        status: plansTab === 'archived' ? 'archived' : 'active',
+      });
       setRecentPlans(r.plans || []);
     } catch (e) { /* ok */ }
+  }
+
+  async function openPlanForView(p) {
+    try {
+      const full = await api.getConductorPlan(p.id);
+      const planObj = full?.plan && typeof full.plan === 'object' ? full.plan : { steps: [] };
+      // Executed plans expose stepResults → show the result card.
+      // Pending / stub plans have steps only → open the proposed-plan UI
+      // (otherwise View fetched successfully but rendered nothing).
+      if (Array.isArray(planObj.stepResults) && planObj.stepResults.length > 0) {
+        setCurrentPlan(null);
+        setInspectedPlan({ ...full, plan: planObj });
+      } else {
+        setInspectedPlan(null);
+        setGoal(full.goal || '');
+        setCurrentPlan({
+          planId: full.id || p.id,
+          plan: planObj,
+          estimate: full.estimate,
+          cost: full.cost,
+        });
+        requestAnimationFrame(() => {
+          document.getElementById('conductor-proposed-plan')?.scrollIntoView({ behavior: 'smooth', block: 'start' });
+        });
+      }
+    } catch (e) { toast.error(e.message || String(e)); }
+  }
+
+  async function handleArchivePlan(p) {
+    if (!window.confirm(t('conductor.confirm_archive', { goal: p.goal }))) return;
+    setArchivingId(p.id);
+    try {
+      await api.archiveConductorPlan(p.id);
+      toast.success(t('conductor.archived'));
+      if (currentPlan?.planId === p.id) setCurrentPlan(null);
+      if (inspectedPlan?.id === p.id) setInspectedPlan(null);
+      await loadRecent();
+    } catch (e) {
+      toast.error(e.message || t('conductor.archive_failed'));
+    }
+    setArchivingId(null);
   }
 
   function resetPlanUi() {
@@ -664,52 +713,78 @@ export default function ConductorPage() {
       )}
 
       <div className="card" style={{ marginTop: 16 }}>
-        <h3 style={{ marginBottom: 14 }}>{t('conductor.recent', { count: recentPlans.length })}</h3>
+        <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 12, marginBottom: 14, flexWrap: 'wrap' }}>
+          <h3 style={{ margin: 0 }}>{t('conductor.recent', { count: recentPlans.length })}</h3>
+          <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap' }}>
+            <button
+              type="button"
+              className={`btn btn-sm ${plansTab === 'active' ? 'btn-primary' : 'btn-secondary'}`}
+              onClick={() => setPlansTab('active')}
+            >
+              {t('conductor.tab_active')}
+            </button>
+            <button
+              type="button"
+              className={`btn btn-sm ${plansTab === 'archived' ? 'btn-primary' : 'btn-secondary'}`}
+              onClick={() => setPlansTab('archived')}
+            >
+              {t('conductor.tab_archived')}
+            </button>
+            <button type="button" className="btn btn-primary btn-sm" onClick={() => setShowCreatePlan(true)}>
+              {t('conductor.new_plan')}
+            </button>
+          </div>
+        </div>
         {recentPlans.length === 0 ? (
-          <div className="empty-state"><p>{t('conductor.no_plans')}</p></div>
+          <div className="empty-state">
+            <p>{plansTab === 'archived' ? t('conductor.no_archived') : t('conductor.no_plans')}</p>
+            {plansTab === 'archived' && <p style={{ fontSize: 13, color: 'var(--text-muted)' }}>{t('conductor.no_archived_hint')}</p>}
+          </div>
         ) : (
           <div className="table-container">
             <table>
-              <thead><tr><th>{t('conductor.col_goal')}</th><th>{t('conductor.col_status')}</th><th>{t('conductor.col_created')}</th><th></th></tr></thead>
+              <thead>
+                <tr>
+                  <th>{t('conductor.col_goal')}</th>
+                  <th>{t('conductor.col_status')}</th>
+                  <th>{t('conductor.col_created')}</th>
+                  <th></th>
+                </tr>
+              </thead>
               <tbody>
                 {recentPlans.map(p => (
                   <tr key={p.id}>
                     <td style={{ maxWidth: 420, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>{p.goal}</td>
                     <td>
                       <span className={`badge ${
-                        p.status === 'complete' ? 'badge-green' :
+                        p.status === 'complete' || p.status === 'approved' ? 'badge-green' :
                         p.status === 'error' ? 'badge-red' :
                         p.status === 'running' || p.status === 'building' ? 'badge-orange' : 'badge-gray'
                       }`}>{t(`conductor.status_${p.status}`)}</span>
                     </td>
                     <td style={{ fontSize: 12, color: 'var(--text-muted)' }}>{new Date(p.created_at).toLocaleString()}</td>
                     <td>
-                      <button className="btn btn-secondary btn-sm" onClick={async () => {
-                        try {
-                          const full = await api.getConductorPlan(p.id);
-                          const planObj = full?.plan && typeof full.plan === 'object' ? full.plan : { steps: [] };
-                          // Executed plans expose stepResults → show the result card.
-                          // Pending / stub plans have steps only → open the proposed-plan UI
-                          // (otherwise View fetched successfully but rendered nothing).
-                          if (Array.isArray(planObj.stepResults) && planObj.stepResults.length > 0) {
-                            setCurrentPlan(null);
-                            setInspectedPlan({ ...full, plan: planObj });
-                          } else {
-                            setInspectedPlan(null);
-                            setGoal(full.goal || '');
-                            setCurrentPlan({
-                              planId: full.id || p.id,
-                              plan: planObj,
-                              estimate: full.estimate,
-                              cost: full.cost,
-                            });
-                            // Bring the proposed plan into view after state commits.
-                            requestAnimationFrame(() => {
-                              document.getElementById('conductor-proposed-plan')?.scrollIntoView({ behavior: 'smooth', block: 'start' });
-                            });
-                          }
-                        } catch (e) { toast.error(e.message || String(e)); }
-                      }}>{t('conductor.view')}</button>
+                      <div style={{ display: 'flex', gap: 6, justifyContent: 'flex-end', flexWrap: 'wrap' }}>
+                        {p.status !== 'archived' && (
+                          <button className="btn btn-secondary btn-sm" onClick={() => openPlanForView(p)}>
+                            {t('conductor.view')}
+                          </button>
+                        )}
+                        {p.status !== 'archived' && (
+                          <button className="btn btn-secondary btn-sm" onClick={() => setEditingPlan(p)}>
+                            {t('conductor.edit')}
+                          </button>
+                        )}
+                        {p.status !== 'archived' && (
+                          <button
+                            className="btn btn-secondary btn-sm"
+                            disabled={archivingId === p.id}
+                            onClick={() => handleArchivePlan(p)}
+                          >
+                            {archivingId === p.id ? t('conductor.archiving') : t('conductor.archive')}
+                          </button>
+                        )}
+                      </div>
                     </td>
                   </tr>
                 ))}
@@ -718,6 +793,122 @@ export default function ConductorPage() {
           </div>
         )}
       </div>
+
+      {showCreatePlan && (
+        <ConductorPlanFormModal
+          mode="create"
+          initial={{ goal: '', rationale: '' }}
+          onClose={() => setShowCreatePlan(false)}
+          onSaved={async () => {
+            setShowCreatePlan(false);
+            setPlansTab('active');
+            await loadRecent();
+          }}
+        />
+      )}
+      {editingPlan && (
+        <ConductorPlanFormModal
+          mode="edit"
+          planId={editingPlan.id}
+          initial={{ goal: editingPlan.goal || '', rationale: '' }}
+          onClose={() => setEditingPlan(null)}
+          onSaved={async () => {
+            setEditingPlan(null);
+            await loadRecent();
+          }}
+        />
+      )}
     </div>
+  );
+}
+
+function ConductorPlanFormModal({ mode, planId, initial, onClose, onSaved }) {
+  const { t } = useI18n();
+  const toast = useToast();
+  const [form, setForm] = useState(initial);
+  const [saving, setSaving] = useState(false);
+  const titleId = mode === 'edit' ? 'conductor-edit-modal-title' : 'conductor-create-modal-title';
+
+  useEffect(() => {
+    let cancelled = false;
+    if (mode !== 'edit' || !planId) return undefined;
+    (async () => {
+      try {
+        const full = await api.getConductorPlan(planId);
+        if (cancelled) return;
+        setForm({
+          goal: full.goal || '',
+          rationale: full.plan?.rationale || full.plan?.notes || '',
+        });
+      } catch { /* keep initial */ }
+    })();
+    return () => { cancelled = true; };
+  }, [mode, planId]);
+
+  const handleSubmit = async (e) => {
+    e.preventDefault();
+    if (!form.goal.trim()) return;
+    setSaving(true);
+    try {
+      if (mode === 'edit') {
+        await api.updateConductorPlan(planId, {
+          goal: form.goal.trim(),
+          rationale: form.rationale,
+        });
+        toast.success(t('conductor.updated'));
+      } else {
+        await api.createConductorPlan({
+          goal: form.goal.trim(),
+          rationale: form.rationale || undefined,
+          status: 'pending_approval',
+        });
+        toast.success(t('conductor.created'));
+      }
+      await onSaved();
+    } catch (err) {
+      toast.error(err.message || String(err));
+    }
+    setSaving(false);
+  };
+
+  return (
+    <Modal onClose={onClose} labelledBy={titleId}>
+      <div className="modal-header">
+        <h3 id={titleId}>
+          {mode === 'edit' ? t('conductor.edit_modal_title') : t('conductor.create_modal_title')}
+        </h3>
+        <button className="btn-icon" onClick={onClose} aria-label={t('common.close')} title={t('common.close')}>✕</button>
+      </div>
+      <form onSubmit={handleSubmit}>
+        <div className="modal-body">
+          <FormField label={t('conductor.form_goal')} required>
+            <textarea
+              className="form-textarea"
+              placeholder={t('conductor.form_goal_placeholder')}
+              value={form.goal}
+              onChange={(e) => setForm((f) => ({ ...f, goal: e.target.value }))}
+              style={{ minHeight: 96 }}
+            />
+          </FormField>
+          <FormField label={t('conductor.form_rationale')}>
+            <textarea
+              className="form-textarea"
+              placeholder={t('conductor.form_rationale_placeholder')}
+              value={form.rationale}
+              onChange={(e) => setForm((f) => ({ ...f, rationale: e.target.value }))}
+              style={{ minHeight: 72 }}
+            />
+          </FormField>
+        </div>
+        <div className="modal-footer">
+          <button type="button" className="btn btn-secondary" onClick={onClose}>{t('common.cancel')}</button>
+          <button type="submit" className="btn btn-primary" disabled={saving}>
+            {saving
+              ? (mode === 'edit' ? t('conductor.saving') : t('conductor.creating'))
+              : (mode === 'edit' ? t('conductor.save_changes') : t('conductor.create_plan'))}
+          </button>
+        </div>
+      </form>
+    </Modal>
   );
 }

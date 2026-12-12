@@ -69,7 +69,7 @@ Seeded into D1 `influencer` for SPA `#/login` testing:
 
 Auth: `POST /api/auth/login`, `GET /api/auth/me`, `POST /api/auth/logout`, `GET /api/auth/workspaces`, `GET /api/auth/permissions|roles`, Google status stub.
 
-Also on Workers (workspace-scoped): campaigns list/create/edit + soft archive (`DELETE` or `POST …/archive`, blocked while contacts/pipeline jobs remain; `start_date`/`end_date` + brief), pipeline/discovery/outreach reads, search, agents catalog/cost, contacts/kols/kol-database lists, mailboxes empty stub, email-templates list, marketplace list/filter/contribute (public fields only), community inbox list/PATCH. Scrapers, email send, agent run, inbox Apify sync → `501 WORKERS_UNSUPPORTED`.
+Also on Workers (workspace-scoped): campaigns list/create/edit + soft archive (`DELETE` or `POST …/archive`, blocked while contacts/pipeline jobs remain; `start_date`/`end_date` + brief), **conductor plans CRUD** (list/create/edit/soft-archive; Build Plan persists a Workers stub — full LLM + agent step execution still Node/Containers), pipeline/discovery/outreach reads, search, agents catalog/cost, contacts/kols/kol-database lists, mailboxes empty stub, email-templates list, marketplace list/filter/contribute (public fields only), community inbox list/PATCH. Scrapers, email send, agent run, inbox Apify sync → `501 WORKERS_UNSUPPORTED`.
 
 Bind secrets (never commit them):
 

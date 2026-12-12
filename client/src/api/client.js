@@ -321,8 +321,17 @@ export const api = {
   // Streaming variant: returns { planId } right away; progress arrives on the
   // plan's SSE channel. Falls back to conductorPlan when EventSource is absent.
   conductorPlanStart: (goal, opts = {}) => request('/conductor/plan/start', { method: 'POST', body: { goal }, ...opts }),
-  listConductorPlans: () => request('/conductor/plans'),
+  listConductorPlans: (params = {}) => {
+    const q = new URLSearchParams();
+    if (params.status) q.set('status', params.status);
+    const qs = q.toString();
+    return request(`/conductor/plans${qs ? `?${qs}` : ''}`);
+  },
   getConductorPlan: (id) => request(`/conductor/plans/${id}`),
+  createConductorPlan: (data) => request('/conductor/plans', { method: 'POST', body: data }),
+  updateConductorPlan: (id, data) => request(`/conductor/plans/${id}`, { method: 'PUT', body: data }),
+  archiveConductorPlan: (id) => request(`/conductor/plans/${id}/archive`, { method: 'POST' }),
+  deleteConductorPlan: (id) => request(`/conductor/plans/${id}`, { method: 'DELETE' }),
   conductorRun: (planId) => request(`/conductor/plans/${planId}/run`, { method: 'POST' }),
   // SSE stream of a plan's build + execution progress. The server resolves the
   // workspace from the plan row, so no workspace param is sent (or trusted).

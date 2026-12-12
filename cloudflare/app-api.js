@@ -116,6 +116,161 @@ async function softArchiveCampaign(db, campaignId, workspaceId) {
   return { ok: json({ success: true, status: 'archived', id: campaignId }) };
 }
 
+/** Deterministic stub plan when LLM keys are unavailable on Workers. */
+function stubConductorPlan(goal) {
+  const g = String(goal || '').trim() || 'Untitled goal';
+  return {
+    steps: [
+      {
+        id: 's1',
+        agent: 'research',
+        stage: 'research',
+        input: { topic: g, notes: 'Workers stub — expand research once LLM is configured' },
+        dependsOn: [],
+        humanApproval: false,
+        notes: 'Gather market / audience context',
+      },
+      {
+        id: 's2',
+        agent: 'strategy',
+        stage: 'strategy',
+        input: { goal: g },
+        dependsOn: ['s1'],
+        humanApproval: false,
+        notes: 'Lock positioning from research',
+      },
+      {
+        id: 's3',
+        agent: 'content-text',
+        stage: 'draft',
+        input: { brief: g },
+        dependsOn: ['s2'],
+        humanApproval: false,
+        notes: 'Draft primary copy',
+      },
+      {
+        id: 's4',
+        agent: 'kol-outreach',
+        stage: 'review',
+        input: { campaign_goal: g },
+        dependsOn: ['s3'],
+        humanApproval: true,
+        notes: 'Prepare outreach drafts (approval required before send)',
+      },
+    ],
+    stages: ['research', 'strategy', 'draft', 'review'],
+    rationale: `Stub plan for "${g.slice(0, 120)}" generated on Cloudflare Workers without an LLM. Review steps, then run on Node/Containers when agents are available.`,
+    humanApprovalGates: ['before kol-outreach send'],
+    estimatedCostUsdCents: 0,
+    estimatedDurationMinutes: 5,
+    stub: true,
+    runtime: 'workers',
+  };
+}
+
+function estimateStubPlan(plan) {
+  const steps = plan?.steps?.length || 0;
+  return { totalUsdCents: plan?.estimatedCostUsdCents || 0, totalQuotaUnits: steps };
+}
+
+function formatConductorPlanSummary(row) {
+  if (!row) return row;
+  return {
+    id: row.id,
+    goal: row.goal,
+    status: row.status,
+    created_at: row.created_at,
+    approved_at: row.approved_at,
+    completed_at: row.completed_at,
+    created_by: row.created_by,
+  };
+}
+
+function formatConductorPlanDetail(row) {
+  if (!row) return row;
+  const planObj = parseMaybeJson(row.plan) || { steps: [] };
+  return {
+    ...row,
+    plan: planObj,
+    estimate: estimateStubPlan(planObj),
+  };
+}
+
+/**
+ * Attachment check for soft-archive:
+ * - active build/run statuses count as jobs
+ * - stepResults / runIds in plan JSON count as runs
+ */
+function conductorAttachmentCounts(row) {
+  const status = row?.status || '';
+  const active = status === 'running' || status === 'building' ? 1 : 0;
+  const planObj = parseMaybeJson(row?.plan) || {};
+  const stepResults = Array.isArray(planObj.stepResults) ? planObj.stepResults : [];
+  const runIds = stepResults.map((s) => s?.runId).filter(Boolean);
+  return {
+    jobs: active,
+    runs: Math.max(stepResults.length, runIds.length),
+    status,
+  };
+}
+
+async function softArchiveConductorPlan(db, planId, workspaceId) {
+  const existing = await db.prepare(
+    `SELECT id, status, plan FROM conductor_plans WHERE id = ? AND workspace_id = ?`
+  ).bind(planId, workspaceId).first();
+  if (!existing) return { error: json({ error: 'Plan not found' }, 404) };
+  if (existing.status === 'archived') {
+    return { ok: json({ success: true, status: 'archived', id: planId }) };
+  }
+  const counts = conductorAttachmentCounts(existing);
+  if (counts.jobs > 0 || counts.runs > 0) {
+    return {
+      error: json({
+        error: 'Cannot archive plan while runs or jobs are still attached',
+        code: 'CONDUCTOR_HAS_ATTACHMENTS',
+        runs: counts.runs,
+        jobs: counts.jobs,
+        status: counts.status,
+      }, 409),
+    };
+  }
+  await db.prepare(
+    `UPDATE conductor_plans SET status = 'archived' WHERE id = ? AND workspace_id = ?`
+  ).bind(planId, workspaceId).run();
+  return { ok: json({ success: true, status: 'archived', id: planId }) };
+}
+
+async function persistConductorPlan(env, { workspace, user, goal, status = 'pending_approval', plan = null }) {
+  const planObj = plan || stubConductorPlan(goal);
+  const planId = crypto.randomUUID();
+  await env.DB.prepare(
+    `INSERT INTO conductor_plans (id, workspace_id, goal, plan, status, created_by)
+     VALUES (?, ?, ?, ?, ?, ?)`
+  ).bind(planId, workspace.id, goal, JSON.stringify(planObj), status, user.id).run();
+  try {
+    await env.DB.prepare(
+      `INSERT INTO agent_runs (id, workspace_id, agent_id, user_id, input, status, cost_usd_cents, input_tokens, output_tokens, completed_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, CURRENT_TIMESTAMP)`
+    ).bind(
+      crypto.randomUUID(),
+      workspace.id,
+      'conductor',
+      user.id,
+      JSON.stringify({ goal, stub: true, planId }),
+      'complete',
+      0,
+      0,
+      0
+    ).run();
+  } catch { /* ignore */ }
+  return {
+    planId,
+    plan: planObj,
+    estimate: estimateStubPlan(planObj),
+    cost: { usdCents: 0, inputTokens: 0, outputTokens: 0, stub: true },
+  };
+}
+
 /**
  * @returns {Promise<Response|null>} null if not handled
  */
@@ -749,103 +904,72 @@ export async function handleAppApi(request, env, path) {
     });
   }
 
+  // ---- Conductor plans CRUD ----
+  // List/create/edit/soft-archive without LLM. Build Plan (/plan, /plan/start) still
+  // persists a Workers stub (full LLM generation is not available here).
+  // Agent step execution stays stubbed; true LLM agent run remains 501 elsewhere.
+
   if (method === 'GET' && path === '/api/conductor/plans') {
     return withAuth(env, request, 'data.read', async ({ workspace }) => {
       try {
-        const { results } = await env.DB.prepare(
-          `SELECT id, goal, status, created_at, approved_at, completed_at
-           FROM conductor_plans WHERE workspace_id = ?
-           ORDER BY created_at DESC LIMIT 50`
-        ).bind(workspace.id).all();
-        return json({ plans: results || [] });
+        const url = new URL(request.url);
+        const statusFilter = (url.searchParams.get('status') || '').toLowerCase();
+        let sql = `SELECT id, goal, status, created_at, approved_at, completed_at, created_by
+                   FROM conductor_plans WHERE workspace_id = ?`;
+        const binds = [workspace.id];
+        if (statusFilter === 'archived') {
+          sql += ` AND status = 'archived'`;
+        } else if (statusFilter === 'active' || statusFilter === 'open') {
+          sql += ` AND (status IS NULL OR status != 'archived')`;
+        } else if (!statusFilter) {
+          // Default list hides archived (campaign CRUD pattern).
+          sql += ` AND (status IS NULL OR status != 'archived')`;
+        }
+        sql += ` ORDER BY created_at DESC LIMIT 50`;
+        const { results } = await env.DB.prepare(sql).bind(...binds).all();
+        return json({ plans: (results || []).map(formatConductorPlanSummary) });
       } catch {
         return json({ plans: [] });
       }
     });
   }
 
-  // Deterministic stub plan when LLM keys are unavailable on Workers.
-  function stubConductorPlan(goal) {
-    const g = String(goal || '').trim() || 'Untitled goal';
-    return {
-      steps: [
-        {
-          id: 's1',
-          agent: 'research',
-          stage: 'research',
-          input: { topic: g, notes: 'Workers stub — expand research once LLM is configured' },
-          dependsOn: [],
-          humanApproval: false,
-          notes: 'Gather market / audience context',
-        },
-        {
-          id: 's2',
-          agent: 'strategy',
-          stage: 'strategy',
-          input: { goal: g },
-          dependsOn: ['s1'],
-          humanApproval: false,
-          notes: 'Lock positioning from research',
-        },
-        {
-          id: 's3',
-          agent: 'content-text',
-          stage: 'draft',
-          input: { brief: g },
-          dependsOn: ['s2'],
-          humanApproval: false,
-          notes: 'Draft primary copy',
-        },
-        {
-          id: 's4',
-          agent: 'kol-outreach',
-          stage: 'review',
-          input: { campaign_goal: g },
-          dependsOn: ['s3'],
-          humanApproval: true,
-          notes: 'Prepare outreach drafts (approval required before send)',
-        },
-      ],
-      stages: ['research', 'strategy', 'draft', 'review'],
-      rationale: `Stub plan for "${g.slice(0, 120)}" generated on Cloudflare Workers without an LLM. Review steps, then run on Node/Containers when agents are available.`,
-      humanApprovalGates: ['before kol-outreach send'],
-      estimatedCostUsdCents: 0,
-      estimatedDurationMinutes: 5,
-      stub: true,
-      runtime: 'workers',
-    };
-  }
-
-  function estimateStubPlan(plan) {
-    const steps = plan?.steps?.length || 0;
-    return { totalUsdCents: plan?.estimatedCostUsdCents || 0, totalQuotaUnits: steps };
-  }
-
-  async function persistConductorPlan(env, { workspace, user, goal, status = 'pending_approval' }) {
-    const plan = stubConductorPlan(goal);
-    const planId = crypto.randomUUID();
-    await env.DB.prepare(
-      `INSERT INTO conductor_plans (id, workspace_id, goal, plan, status, created_by)
-       VALUES (?, ?, ?, ?, ?, ?)`
-    ).bind(planId, workspace.id, goal, JSON.stringify(plan), status, user.id).run();
-    // Best-effort usage bookkeeping (mirrors Express conductor path)
-    try {
-      await env.DB.prepare(
-        `INSERT INTO agent_runs (id, workspace_id, agent_id, user_id, input, status, cost_usd_cents, input_tokens, output_tokens, completed_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, CURRENT_TIMESTAMP)`
-      ).bind(
-        crypto.randomUUID(),
-        workspace.id,
-        'conductor',
-        user.id,
-        JSON.stringify({ goal, stub: true }),
-        'complete',
-        0,
-        0,
-        0
-      ).run();
-    } catch { /* ignore */ }
-    return { planId, plan, estimate: estimateStubPlan(plan), cost: { usdCents: 0, inputTokens: 0, outputTokens: 0, stub: true } };
+  // Explicit CRUD create (draft/stub plan — no LLM).
+  if (method === 'POST' && path === '/api/conductor/plans') {
+    return withAuth(env, request, 'agent.run', async ({ workspace, user }) => {
+      const body = await readJson(request);
+      const goal = String(body.goal || '').trim();
+      if (!goal) return json({ error: 'goal is required' }, 400);
+      try {
+        const status = body.status === 'draft' ? 'draft' : 'pending_approval';
+        let planObj = null;
+        if (body.plan && typeof body.plan === 'object') {
+          planObj = body.plan;
+        } else if (body.rationale || body.notes) {
+          planObj = stubConductorPlan(goal);
+          if (body.rationale) planObj.rationale = String(body.rationale);
+          if (body.notes) planObj.notes = String(body.notes);
+        }
+        const saved = await persistConductorPlan(env, {
+          workspace,
+          user,
+          goal,
+          status,
+          plan: planObj,
+        });
+        const row = await env.DB.prepare(
+          `SELECT * FROM conductor_plans WHERE id = ? AND workspace_id = ?`
+        ).bind(saved.planId, workspace.id).first();
+        return json({
+          ...formatConductorPlanDetail(row),
+          planId: saved.planId,
+          cost: saved.cost,
+          estimate: saved.estimate,
+        }, 201);
+      } catch (e) {
+        return json({ error: String(e?.message || e) }, 500);
+      }
+    });
   }
 
   // Build Plan (SSE start) — persist stub immediately so poll fallback succeeds.
@@ -863,7 +987,7 @@ export async function handleAppApi(request, env, path) {
     });
   }
 
-  // Build Plan (blocking fallback)
+  // Build Plan (blocking fallback) — Workers stub, not full LLM.
   if (method === 'POST' && path === '/api/conductor/plan') {
     return withAuth(env, request, 'agent.run', async ({ workspace, user }) => {
       const body = await readJson(request);
@@ -876,6 +1000,7 @@ export async function handleAppApi(request, env, path) {
           plan: saved.plan,
           cost: saved.cost,
           estimate: saved.estimate,
+          stub: true,
         });
       } catch (e) {
         return json({ error: String(e?.message || e) }, 500);
@@ -883,21 +1008,86 @@ export async function handleAppApi(request, env, path) {
     });
   }
 
-  const conductorPlanMatch = path.match(/^\/api\/conductor\/plans\/([^/]+)$/);
-  if (conductorPlanMatch && method === 'GET') {
-    const planId = decodeURIComponent(conductorPlanMatch[1]);
-    return withAuth(env, request, 'data.read', async ({ workspace }) => {
-      const row = await env.DB.prepare(
-        `SELECT * FROM conductor_plans WHERE id = ? AND workspace_id = ?`
-      ).bind(planId, workspace.id).first();
-      if (!row) return json({ error: 'Plan not found' }, 404);
-      const planObj = parseMaybeJson(row.plan) || { steps: [] };
-      return json({
-        ...row,
-        plan: planObj,
-        estimate: estimateStubPlan(planObj),
-      });
+  const conductorArchiveMatch = path.match(/^\/api\/conductor\/plans\/([^/]+)\/archive$/);
+  if (conductorArchiveMatch && method === 'POST') {
+    const planId = decodeURIComponent(conductorArchiveMatch[1]);
+    return withAuth(env, request, 'agent.run', async ({ workspace }) => {
+      const result = await softArchiveConductorPlan(env.DB, planId, workspace.id);
+      return result.error || result.ok;
     });
+  }
+
+  const conductorPlanMatch = path.match(/^\/api\/conductor\/plans\/([^/]+)$/);
+  if (conductorPlanMatch) {
+    const planId = decodeURIComponent(conductorPlanMatch[1]);
+    if (method === 'GET') {
+      return withAuth(env, request, 'data.read', async ({ workspace }) => {
+        const row = await env.DB.prepare(
+          `SELECT * FROM conductor_plans WHERE id = ? AND workspace_id = ?`
+        ).bind(planId, workspace.id).first();
+        if (!row) return json({ error: 'Plan not found' }, 404);
+        return json(formatConductorPlanDetail(row));
+      });
+    }
+    if (method === 'PUT' || method === 'PATCH') {
+      return withAuth(env, request, 'agent.run', async ({ workspace }) => {
+        const body = await readJson(request);
+        const existing = await env.DB.prepare(
+          `SELECT * FROM conductor_plans WHERE id = ? AND workspace_id = ?`
+        ).bind(planId, workspace.id).first();
+        if (!existing) return json({ error: 'Plan not found' }, 404);
+        if (existing.status === 'archived') {
+          return json({ error: 'Archived plans cannot be edited', code: 'CONDUCTOR_ARCHIVED' }, 409);
+        }
+
+        if (body.status === 'archived' && existing.status !== 'archived') {
+          const result = await softArchiveConductorPlan(env.DB, planId, workspace.id);
+          if (result.error) return result.error;
+        }
+
+        const nextGoal = body.goal != null ? String(body.goal).trim() : null;
+        if (nextGoal !== null && !nextGoal) return json({ error: 'goal is required' }, 400);
+
+        let nextPlanJson = null;
+        if (body.plan && typeof body.plan === 'object') {
+          nextPlanJson = JSON.stringify(body.plan);
+        } else if (body.rationale != null || body.notes != null) {
+          const planObj = parseMaybeJson(existing.plan) || stubConductorPlan(nextGoal || existing.goal);
+          if (body.rationale != null) planObj.rationale = String(body.rationale);
+          if (body.notes != null) planObj.notes = String(body.notes);
+          nextPlanJson = JSON.stringify(planObj);
+        }
+
+        const nextStatus = body.status === 'archived'
+          ? 'archived'
+          : (body.status != null ? String(body.status) : null);
+
+        await env.DB.prepare(
+          `UPDATE conductor_plans SET
+             goal = COALESCE(?, goal),
+             plan = COALESCE(?, plan),
+             status = COALESCE(?, status)
+           WHERE id = ? AND workspace_id = ?`
+        ).bind(
+          nextGoal,
+          nextPlanJson,
+          nextStatus,
+          planId,
+          workspace.id
+        ).run();
+
+        const row = await env.DB.prepare(
+          `SELECT * FROM conductor_plans WHERE id = ? AND workspace_id = ?`
+        ).bind(planId, workspace.id).first();
+        return json(formatConductorPlanDetail(row));
+      });
+    }
+    if (method === 'DELETE') {
+      return withAuth(env, request, 'agent.run', async ({ workspace }) => {
+        const result = await softArchiveConductorPlan(env.DB, planId, workspace.id);
+        return result.error || result.ok;
+      });
+    }
   }
 
   if (method === 'POST' && path.match(/^\/api\/conductor\/plans\/[^/]+\/run$/)) {
@@ -907,6 +1097,9 @@ export async function handleAppApi(request, env, path) {
         `SELECT id, status FROM conductor_plans WHERE id = ? AND workspace_id = ?`
       ).bind(planId, workspace.id).first();
       if (!row) return json({ error: 'Plan not found' }, 404);
+      if (row.status === 'archived') {
+        return json({ error: 'Archived plans cannot be run', code: 'CONDUCTOR_ARCHIVED' }, 409);
+      }
       // Mark approved but do not execute agents on Workers.
       await env.DB.prepare(
         `UPDATE conductor_plans SET status='approved', approved_at=CURRENT_TIMESTAMP WHERE id=? AND workspace_id=?`
