@@ -420,6 +420,11 @@ export const api = {
     const q = new URLSearchParams(params).toString();
     return request(`/admin/apify-runs${q ? '?' + q : ''}`);
   },
+  getApifyRun: (id) => request(`/admin/apify-runs/${id}`),
+  createApifyRun: (data) => request('/admin/apify-runs', { method: 'POST', body: data }),
+  updateApifyRun: (id, data) => request(`/admin/apify-runs/${id}`, { method: 'PUT', body: data }),
+  archiveApifyRun: (id) => request(`/admin/apify-runs/${id}/archive`, { method: 'POST' }),
+  deleteApifyRun: (id) => request(`/admin/apify-runs/${id}`, { method: 'DELETE' }),
   reapApifyRuns: () => request('/admin/apify-runs/reap', { method: 'POST' }),
 
   // Inbox sync via Apify (IG / TikTok comments)

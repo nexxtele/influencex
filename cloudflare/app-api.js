@@ -2060,8 +2060,71 @@ export async function handleAppApi(request, env, path) {
   // ---- Platform-admin Apify runs (ops) ----
   // Matches Express: requirePlatformAdmin + list across all workspaces (intentional).
   // No live Apify API on Workers — D1-backed rows only; reap flips stuck running → timeout.
+  // CRUD (create/edit/soft-archive/hard-delete) is Workers-side ops tooling; Express only had list+reap.
 
   const APIFY_STUCK_THRESHOLD_MINUTES = 60;
+  const APIFY_RUN_STATUSES = new Set(['pending', 'running', 'succeeded', 'failed', 'timeout']);
+
+  function formatApifyRun(row) {
+    if (!row) return null;
+    return {
+      id: row.id,
+      workspace_id: row.workspace_id || null,
+      actor_id: row.actor_id,
+      run_id: row.run_id || null,
+      status: row.status,
+      cost_usd: row.cost_usd != null ? Number(row.cost_usd) : 0,
+      duration_ms: row.duration_ms != null ? Number(row.duration_ms) : null,
+      error_message: row.error_message || null,
+      started_at: row.started_at || null,
+      finished_at: row.finished_at || null,
+      archived: Number(row.archived) === 1,
+    };
+  }
+
+  async function loadApifyRun(db, id) {
+    return db.prepare(
+      `SELECT id, workspace_id, actor_id, run_id, status, cost_usd, duration_ms,
+              error_message, started_at, finished_at, archived
+       FROM apify_runs WHERE id = ?`
+    ).bind(id).first();
+  }
+
+  /** Soft-archive. Blocks while status is still running. */
+  async function softArchiveApifyRun(db, id) {
+    const existing = await loadApifyRun(db, id);
+    if (!existing) return { error: json({ error: 'Apify run not found' }, 404) };
+    if (Number(existing.archived) === 1) {
+      return { ok: json(formatApifyRun(existing)) };
+    }
+    if (existing.status === 'running') {
+      return {
+        error: json({
+          error: 'Cannot archive a still-running Apify run. Reap or wait for completion first.',
+          code: 'APIFY_RUN_STILL_RUNNING',
+        }, 409),
+      };
+    }
+    await db.prepare(`UPDATE apify_runs SET archived = 1 WHERE id = ?`).bind(id).run();
+    const updated = await loadApifyRun(db, id);
+    return { ok: json(formatApifyRun(updated)) };
+  }
+
+  /** Hard-delete. Same running guard as soft-archive. */
+  async function hardDeleteApifyRun(db, id) {
+    const existing = await loadApifyRun(db, id);
+    if (!existing) return { error: json({ error: 'Apify run not found' }, 404) };
+    if (existing.status === 'running') {
+      return {
+        error: json({
+          error: 'Cannot delete a still-running Apify run. Reap or wait for completion first.',
+          code: 'APIFY_RUN_STILL_RUNNING',
+        }, 409),
+      };
+    }
+    await db.prepare(`DELETE FROM apify_runs WHERE id = ?`).bind(id).run();
+    return { ok: json({ ok: true, id }) };
+  }
 
   if (method === 'GET' && path === '/api/admin/apify-runs') {
     return withAuth(env, request, null, async ({ user }) => {
@@ -2070,25 +2133,31 @@ export async function handleAppApi(request, env, path) {
       }
       const url = new URL(request.url);
       const status = (url.searchParams.get('status') || '').trim() || null;
+      // archived=0 (default) | 1 | all — soft-archive filter; distinct from run status.
+      const archivedParam = (url.searchParams.get('archived') || '0').trim().toLowerCase();
       const limit = Math.min(parseInt(url.searchParams.get('limit') || '100', 10) || 100, 500);
       try {
         let sql = `SELECT id, workspace_id, actor_id, run_id, status, cost_usd, duration_ms,
-                          error_message, started_at, finished_at
-                   FROM apify_runs`;
+                          error_message, started_at, finished_at, archived
+                   FROM apify_runs WHERE 1=1`;
         const binds = [];
+        if (archivedParam === '1' || archivedParam === 'true') {
+          sql += ` AND archived = 1`;
+        } else if (archivedParam !== 'all') {
+          sql += ` AND COALESCE(archived, 0) = 0`;
+        }
         if (status) {
-          sql += ` WHERE status = ?`;
+          sql += ` AND status = ?`;
           binds.push(status);
         }
         sql += ` ORDER BY started_at DESC LIMIT ?`;
         binds.push(limit);
         const { results } = await env.DB.prepare(sql).bind(...binds).all();
         return json({
-          runs: results || [],
+          runs: (results || []).map(formatApifyRun),
           threshold_minutes: APIFY_STUCK_THRESHOLD_MINUTES,
         });
       } catch (e) {
-        // Table missing → empty list (migration not applied yet).
         return json({
           runs: [],
           threshold_minutes: APIFY_STUCK_THRESHOLD_MINUTES,
@@ -2107,7 +2176,8 @@ export async function handleAppApi(request, env, path) {
       let reaped = 0;
       try {
         const { results } = await env.DB.prepare(
-          `SELECT id FROM apify_runs WHERE status = 'running' AND started_at < ?`
+          `SELECT id FROM apify_runs
+           WHERE status = 'running' AND COALESCE(archived, 0) = 0 AND started_at < ?`
         ).bind(cutoff).all();
         for (const row of results || []) {
           await env.DB.prepare(
@@ -2129,6 +2199,173 @@ export async function handleAppApi(request, env, path) {
       }
       return json({ reaped, cutoff, stub: true });
     });
+  }
+
+  if (method === 'POST' && path === '/api/admin/apify-runs') {
+    return withAuth(env, request, null, async ({ user, workspace }) => {
+      if (user.role !== 'admin') {
+        return json({ error: 'Only platform admins can perform this action' }, 403);
+      }
+      const body = await readJson(request);
+      const actorId = String(body?.actor_id || '').trim();
+      if (!actorId) {
+        return json({ error: 'actor_id is required' }, 400);
+      }
+      let status = String(body?.status || 'pending').trim().toLowerCase();
+      if (!APIFY_RUN_STATUSES.has(status)) status = 'pending';
+      const id = crypto.randomUUID();
+      const workspaceId = body?.workspace_id != null && String(body.workspace_id).trim()
+        ? String(body.workspace_id).trim()
+        : (workspace?.id || null);
+      const runId = body?.run_id != null ? String(body.run_id).trim() || null : null;
+      const errorMessage = body?.error_message != null ? String(body.error_message) : null;
+      const costUsd = body?.cost_usd != null ? Number(body.cost_usd) || 0 : 0;
+      const durationMs = body?.duration_ms != null && body.duration_ms !== ''
+        ? parseInt(body.duration_ms, 10)
+        : null;
+      const finishedAt = (status === 'succeeded' || status === 'failed' || status === 'timeout')
+        ? new Date().toISOString()
+        : null;
+      await env.DB.prepare(
+        `INSERT INTO apify_runs
+           (id, workspace_id, actor_id, run_id, status, cost_usd, duration_ms,
+            error_message, started_at, finished_at, archived)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, CURRENT_TIMESTAMP, ?, 0)`
+      ).bind(
+        id,
+        workspaceId,
+        actorId,
+        runId,
+        status,
+        costUsd,
+        Number.isFinite(durationMs) ? durationMs : null,
+        errorMessage,
+        finishedAt
+      ).run();
+      const row = await loadApifyRun(env.DB, id);
+      return json(formatApifyRun(row), 201);
+    });
+  }
+
+  const apifyArchiveMatch = path.match(/^\/api\/admin\/apify-runs\/([^/]+)\/archive$/);
+  if (method === 'POST' && apifyArchiveMatch) {
+    const runId = decodeURIComponent(apifyArchiveMatch[1]);
+    return withAuth(env, request, null, async ({ user }) => {
+      if (user.role !== 'admin') {
+        return json({ error: 'Only platform admins can perform this action' }, 403);
+      }
+      const result = await softArchiveApifyRun(env.DB, runId);
+      return result.error || result.ok;
+    });
+  }
+
+  const apifyRunMatch = path.match(/^\/api\/admin\/apify-runs\/([^/]+)$/);
+  if (apifyRunMatch) {
+    const runId = decodeURIComponent(apifyRunMatch[1]);
+
+    if (method === 'GET') {
+      return withAuth(env, request, null, async ({ user }) => {
+        if (user.role !== 'admin') {
+          return json({ error: 'Only platform admins can perform this action' }, 403);
+        }
+        const row = await loadApifyRun(env.DB, runId);
+        if (!row) return json({ error: 'Apify run not found' }, 404);
+        return json(formatApifyRun(row));
+      });
+    }
+
+    if (method === 'PUT' || method === 'PATCH') {
+      return withAuth(env, request, null, async ({ user }) => {
+        if (user.role !== 'admin') {
+          return json({ error: 'Only platform admins can perform this action' }, 403);
+        }
+        const existing = await loadApifyRun(env.DB, runId);
+        if (!existing) return json({ error: 'Apify run not found' }, 404);
+        const body = await readJson(request);
+
+        const actorId = body?.actor_id != null
+          ? String(body.actor_id).trim()
+          : existing.actor_id;
+        if (!actorId) return json({ error: 'actor_id is required' }, 400);
+
+        let status = existing.status;
+        if (body?.status != null) {
+          const next = String(body.status).trim().toLowerCase();
+          if (APIFY_RUN_STATUSES.has(next)) status = next;
+        }
+
+        const workspaceId = body?.workspace_id !== undefined
+          ? (body.workspace_id == null || body.workspace_id === ''
+            ? null
+            : String(body.workspace_id).trim())
+          : existing.workspace_id;
+
+        const apifyRunId = body?.run_id !== undefined
+          ? (body.run_id == null || body.run_id === '' ? null : String(body.run_id).trim())
+          : existing.run_id;
+
+        const errorMessage = body?.error_message !== undefined
+          ? (body.error_message == null ? null : String(body.error_message))
+          : existing.error_message;
+
+        const costUsd = body?.cost_usd !== undefined
+          ? Number(body.cost_usd) || 0
+          : (existing.cost_usd != null ? Number(existing.cost_usd) : 0);
+
+        let durationMs = existing.duration_ms;
+        if (body?.duration_ms !== undefined) {
+          if (body.duration_ms === null || body.duration_ms === '') durationMs = null;
+          else {
+            const n = parseInt(body.duration_ms, 10);
+            durationMs = Number.isFinite(n) ? n : null;
+          }
+        }
+
+        let finishedAt = existing.finished_at;
+        if (status !== existing.status) {
+          if (status === 'succeeded' || status === 'failed' || status === 'timeout') {
+            finishedAt = new Date().toISOString();
+          } else if (status === 'running' || status === 'pending') {
+            finishedAt = null;
+          }
+        }
+
+        if (body?.archived === true || body?.archived === 1) {
+          const result = await softArchiveApifyRun(env.DB, runId);
+          if (result.error) return result.error;
+        }
+
+        await env.DB.prepare(
+          `UPDATE apify_runs
+           SET workspace_id = ?, actor_id = ?, run_id = ?, status = ?,
+               cost_usd = ?, duration_ms = ?, error_message = ?, finished_at = ?
+           WHERE id = ?`
+        ).bind(
+          workspaceId,
+          actorId,
+          apifyRunId,
+          status,
+          costUsd,
+          durationMs,
+          errorMessage,
+          finishedAt,
+          runId
+        ).run();
+
+        const updated = await loadApifyRun(env.DB, runId);
+        return json(formatApifyRun(updated));
+      });
+    }
+
+    if (method === 'DELETE') {
+      return withAuth(env, request, null, async ({ user }) => {
+        if (user.role !== 'admin') {
+          return json({ error: 'Only platform admins can perform this action' }, 403);
+        }
+        const result = await hardDeleteApifyRun(env.DB, runId);
+        return result.error || result.ok;
+      });
+    }
   }
 
   // Explicit 501 for known write/side-effect routes that need Node
